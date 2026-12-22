@@ -100,6 +100,10 @@ function loadConfig(): DisplayConfig {
       layout,
       temperatureUnit,
       showSeconds: saved.showSeconds ?? false,
+      showDate: saved.showDate ?? true,
+      showStatus: saved.showStatus ?? true,
+      showFooter: saved.showFooter ?? true,
+      showKeyCount: saved.showKeyCount ?? true,
       showWeatherTemp: saved.showWeatherTemp ?? true,
       showWeatherHumidity: saved.showWeatherHumidity ?? true,
       showWeatherForecast: saved.showWeatherForecast ?? true,
@@ -645,11 +649,16 @@ export default function DisplayStudio() {
       const showClockVal =
         cfg.layout === "weather" ? cfg.showWeatherClock : cfg.showClock;
 
+      // Khớp ESP32-S3 CFG| fields[0..11]:
+      // 0:layout 1:clockFormat 2:dateFormat 3:showClock 4:showSeconds 5:showWifi 6:showBattery
+      // 7:temperatureUnit 8:showKeyCount 9:showDate 10:showStatus 11:showFooter
       const cfgCmd = `CFG|${cfg.layout}|${cfg.clockFormat}|${cfg.dateFormat}|${
         showClockVal ? 1 : 0
       }|${cfg.showSeconds ? 1 : 0}|${cfg.showWifi ? 1 : 0}|${
         cfg.showBattery ? 1 : 0
-      }|${cfg.temperatureUnit}`;
+      }|${cfg.temperatureUnit}|${cfg.showKeyCount ? 1 : 0}|${
+        cfg.showDate ? 1 : 0
+      }|${cfg.showStatus ? 1 : 0}|${cfg.showFooter ? 1 : 0}`;
 
       const wcfgCmd = `WCFG|${cfg.showWeatherTemp ? 1 : 0}|${
         cfg.showWeatherHumidity ? 1 : 0
