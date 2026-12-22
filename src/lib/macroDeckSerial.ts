@@ -11,13 +11,27 @@ export interface DeviceInfo {
   keyCount: number;
 }
 
-export type KeyActionType = "SHORTCUT" | "TEXT" | "URL" | "CMD";
+export type KeyActionName =
+  | "NONE"
+  | "PASTE"
+  | "COPY"
+  | "VOL_UP"
+  | "VOL_DOWN"
+  | "MUTE"
+  | "SHUTDOWN"
+  | "BRT_UP"
+  | "BRT_DOWN";
 
 export interface KeyConfig {
   index: number; // 0..5
   label: string;
-  type: KeyActionType;
-  value: string;
+  action: KeyActionName;
+}
+
+export interface EncoderConfig {
+  cw: KeyActionName;
+  ccw: KeyActionName;
+  sw: KeyActionName;
 }
 
 export type ConnectionStatus =
@@ -26,31 +40,34 @@ export type ConnectionStatus =
   | "connected"
   | "error";
 
-export type DisplayLayoutType = "dashboard" | "minimal" | "system";
+export type DisplayLayoutType = "dashboard" | "minimal" | "system" | "weather";
 
-export interface SyncClockOptions {
+export interface WeatherDisplayFlags {
+  showWeatherTemp?: boolean;
+  showWeatherHumidity?: boolean;
+  showWeatherForecast?: boolean;
+  showWeatherClock?: boolean;
+  showWeatherDate?: boolean;
+  showWeatherFooter?: boolean;
+}
+
+export interface SyncClockOptions extends WeatherDisplayFlags {
   layout?: DisplayLayoutType;
+  title?: string;
+  subtitle?: string;
   showClock?: boolean;
   showSeconds?: boolean;
   showWifi?: boolean;
   showBattery?: boolean;
   clockFormat?: "24h" | "12h";
   dateFormat?: "DD/MM/YYYY" | "MM/DD/YYYY" | "YYYY-MM-DD";
+  temperatureUnit?: "C" | "F";
 }
 
-export interface AgentConfigPatch {
-  port?: string | null;
-  display?: Partial<SyncClockOptions>;
-  weather?: Record<string, unknown>;
-  keys?: Record<string, unknown>;
-  baudrate?: number;
-}
-
-export interface AgentHelperOptions {
-  enabled?: boolean;
-  baseUrl?: string; // mặc định http://127.0.0.1:47890
-  leaseSeconds?: number;
-  heartbeatMs?: number;
+export interface WifiAckEvent {
+  type: "save" | "clear";
+  ok: boolean;
+  message: string;
 }
 
 export interface SerialEvents {
@@ -59,6 +76,8 @@ export interface SerialEvents {
   deviceInfo: (info: DeviceInfo) => void;
   keyDown: (keyIndex: number) => void;
   pong: (rttMs: number) => void;
+  wifiAck: (result: WifiAckEvent) => void;
+  cfgMode: (enabled: boolean) => void;
 }
 
 interface SerialPortFilter {
@@ -94,7 +113,6 @@ interface SerialNavigatorLike {
 const DEFAULT_WIDTH = 320;
 const DEFAULT_HEIGHT = 240;
 const DEFAULT_BAND_ROWS = 8;
-const DEFAULT_HELPER_URL = "http://127.0.0.1:47890";
 const COM_PORT_STORAGE_KEY = "macrodeck_com_port";
 const DISPLAY_CONFIG_STORAGE_KEY = "macro-deck-display-config-v1";
 
@@ -137,12 +155,21 @@ function loadSavedDisplayClockOptions(): SyncClockOptions {
     const parsed = JSON.parse(raw) as Partial<SyncClockOptions>;
     return {
       layout: parsed.layout,
+      title: parsed.title,
+      subtitle: parsed.subtitle,
       showClock: parsed.showClock,
       showSeconds: parsed.showSeconds,
       showWifi: parsed.showWifi,
       showBattery: parsed.showBattery,
       clockFormat: parsed.clockFormat,
       dateFormat: parsed.dateFormat,
+      temperatureUnit: parsed.temperatureUnit === "F" ? "F" : "C",
+      showWeatherTemp: parsed.showWeatherTemp,
+      showWeatherHumidity: parsed.showWeatherHumidity,
+      showWeatherForecast: parsed.showWeatherForecast,
+      showWeatherClock: parsed.showWeatherClock,
+      showWeatherDate: parsed.showWeatherDate,
+      showWeatherFooter: parsed.showWeatherFooter,
     };
   } catch {
     return {};
@@ -163,11 +190,9 @@ export class MacroDeckSerialClient {
   private isDisconnecting = false;
   private deviceInfo: DeviceInfo | null = null;
   private lastPingSentAt = 0;
-  private lastReqTimeSyncAt = 0;
 
-  private helperUrl = DEFAULT_HELPER_URL;
-  private helperEnabled = true;
-  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private autoReplyReqTime = true;
 
   private writeQueue: Promise<void> = Promise.resolve();
   private frameAckResolver: ((result: { ok: boolean; msg: string }) => void) | null =
@@ -181,10 +206,18 @@ export class MacroDeckSerialClient {
     deviceInfo: new Set(),
     keyDown: new Set(),
     pong: new Set(),
+    wifiAck: new Set(),
+    cfgMode: new Set(),
   };
 
   private handleDisconnectEvent = () => {
     void this.disconnect("Thiết bị đã bị rút cáp.");
+  };
+
+  private handlePageHide = () => {
+    if (this.status === "connected" && this.writer) {
+      void this.writeRaw(this.textEncoder.encode("CFG_MODE|0\n")).catch(() => {});
+    }
   };
 
   public isSupported(): boolean {
@@ -198,6 +231,10 @@ export class MacroDeckSerialClient {
 
   public getDeviceInfo(): DeviceInfo | null {
     return this.deviceInfo;
+  }
+
+  public setAutoReplyReqTime(enabled: boolean): void {
+    this.autoReplyReqTime = enabled;
   }
 
   public on<K extends keyof SerialEvents>(
@@ -224,119 +261,25 @@ export class MacroDeckSerialClient {
     this.emit("status", next, error);
   }
 
-  // --- Agent Helper control (chỉ gọi khi bấm Kết nối / Ngắt kết nối) ---
-  private async pauseAgent(leaseSeconds: number): Promise<void> {
-    if (!this.helperEnabled || typeof fetch === "undefined") return;
-    try {
-      await fetch(`${this.helperUrl}/agent/pause`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ leaseSeconds }),
-        signal: AbortSignal.timeout(1500),
-      });
-      await new Promise((r) => setTimeout(r, 450));
-    } catch {
-      // Không có helper thì bỏ qua, vẫn cho mở Web Serial
-    }
-  }
-
-  private startHeartbeat(intervalMs: number): void {
-    this.stopHeartbeat();
-    if (!this.helperEnabled || typeof fetch === "undefined") return;
-    this.heartbeatTimer = setInterval(() => {
-      void fetch(`${this.helperUrl}/agent/ping`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ leaseSeconds: 30 }),
-        keepalive: true,
-      }).catch(() => {});
+  private startKeepalive(intervalMs = 15000): void {
+    this.stopKeepalive();
+    this.keepaliveTimer = setInterval(() => {
+      if (this.status === "connected") {
+        void this.ping().catch(() => {});
+      }
     }, intervalMs);
   }
 
-  private stopHeartbeat(): void {
-    if (this.heartbeatTimer !== null) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-  }
-
-  private resumeAgent(): void {
-    this.stopHeartbeat();
-    if (!this.helperEnabled) return;
-    const payload = JSON.stringify({});
-    try {
-      if (typeof navigator !== "undefined" && "sendBeacon" in navigator) {
-        const ok = navigator.sendBeacon(
-          `${this.helperUrl}/agent/resume`,
-          new Blob([payload], { type: "text/plain;charset=UTF-8" })
-        );
-        if (ok) return;
-      }
-    } catch {
-      // fallback fetch
-    }
-    if (typeof fetch !== "undefined") {
-      void fetch(`${this.helperUrl}/agent/resume`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: payload,
-        keepalive: true,
-      }).catch(() => {});
-    }
-  }
-
-  public async setComPort(port?: string | null): Promise<{
-    port: string | null;
-    synced: boolean;
-  }> {
-    const normalized = setSavedComPort(port);
-    const synced = await this.syncAgentConfig({ port: normalized });
-    return { port: normalized, synced };
-  }
-
-  public async getAgentConfig(): Promise<Record<string, unknown> | null> {
-    if (!this.helperEnabled || typeof fetch === "undefined") return null;
-    try {
-      const res = await fetch(`${this.helperUrl}/config`, {
-        method: "GET",
-        signal: AbortSignal.timeout(1500),
-      });
-      if (!res.ok) return null;
-      const data = (await res.json()) as Record<string, unknown>;
-      if (typeof data.port === "string" || data.port === null) {
-        setSavedComPort(data.port);
-      }
-      return data;
-    } catch {
-      return null;
-    }
-  }
-
-  public async syncAgentConfig(patch: AgentConfigPatch): Promise<boolean> {
-    const normalizedPatch: AgentConfigPatch = { ...patch };
-    if ("port" in patch) {
-      const normalizedPort = setSavedComPort(patch.port);
-      normalizedPatch.port = normalizedPort;
-    }
-
-    if (!this.helperEnabled || typeof fetch === "undefined") return false;
-    try {
-      const res = await fetch(`${this.helperUrl}/config`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(normalizedPatch),
-        signal: AbortSignal.timeout(1500),
-      });
-      return res.ok;
-    } catch {
-      return false;
+  private stopKeepalive(): void {
+    if (this.keepaliveTimer !== null) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
     }
   }
 
   public async connect(
     baudRate = 2000000,
-    options?: SerialPortRequestOptions,
-    helperOptions?: AgentHelperOptions
+    options?: SerialPortRequestOptions
   ): Promise<void> {
     if (!this.isSupported()) {
       const msg =
@@ -349,17 +292,9 @@ export class MacroDeckSerialClient {
       return;
     }
 
-    this.helperEnabled = helperOptions?.enabled ?? true;
-    this.helperUrl = (helperOptions?.baseUrl ?? DEFAULT_HELPER_URL).replace(
-      /\/+$/,
-      ""
-    );
-
     this.setStatus("connecting");
 
     try {
-      await this.pauseAgent(helperOptions?.leaseSeconds ?? 30);
-
       const serial = (navigator as unknown as { serial: SerialNavigatorLike })
         .serial;
       const port = await serial.requestPort(options);
@@ -384,16 +319,20 @@ export class MacroDeckSerialClient {
           navigator.serial as unknown as EventTarget
         ).addEventListener("disconnect", this.handleDisconnectEvent);
       }
+      if (typeof window !== "undefined") {
+        window.addEventListener("pagehide", this.handlePageHide);
+      }
 
       this.setStatus("connected");
-      this.startHeartbeat(helperOptions?.heartbeatMs ?? 10000);
       this.readLoopPromise = this.readLoop();
+      this.startKeepalive(15000);
 
       await this.handshake();
+      await this.setConfigMode(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Kết nối Serial thất bại.";
-      await this.cleanupStreams(false);
-      this.resumeAgent();
+      this.stopKeepalive();
+      await this.cleanupStreams(false, false);
       this.setStatus("error", msg);
       throw err;
     }
@@ -402,21 +341,35 @@ export class MacroDeckSerialClient {
   public async disconnect(reason?: string): Promise<void> {
     if (this.isDisconnecting) return;
     this.isDisconnecting = true;
+    this.stopKeepalive();
     try {
-      await this.cleanupStreams(true);
+      await this.cleanupStreams(true, true);
       this.deviceInfo = null;
-      this.resumeAgent();
       this.setStatus("disconnected", reason);
     } finally {
       this.isDisconnecting = false;
     }
   }
 
-  private async cleanupStreams(waitReadLoop: boolean): Promise<void> {
+  private async cleanupStreams(
+    waitReadLoop: boolean,
+    sendUnlock: boolean
+  ): Promise<void> {
     if (typeof navigator !== "undefined" && "serial" in navigator) {
       (
         navigator.serial as unknown as EventTarget
       ).removeEventListener("disconnect", this.handleDisconnectEvent);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.handlePageHide);
+    }
+
+    if (sendUnlock && this.writer) {
+      try {
+        await this.writer.write(this.textEncoder.encode("CFG_MODE|0\n"));
+      } catch {
+        // ignore if already unplugged
+      }
     }
 
     if (this.frameAckResolver) {
@@ -509,14 +462,49 @@ export class MacroDeckSerialClient {
   private handleLine(line: string): void {
     this.emit("line", line);
 
+    if (line === "CFG_MODE_ON") {
+      this.emit("cfgMode", true);
+      return;
+    }
+
+    if (line === "CFG_MODE_OFF") {
+      this.emit("cfgMode", false);
+      return;
+    }
+
     if (line === "REQ_TIME") {
-      const now = performance.now();
-      if (now - this.lastReqTimeSyncAt >= 1500) {
-        this.lastReqTimeSyncAt = now;
+      if (this.autoReplyReqTime && this.status === "connected") {
         void this.syncClock(new Date(), loadSavedDisplayClockOptions()).catch(
           () => {}
         );
       }
+      return;
+    }
+
+    if (line === "WIFI_OK") {
+      this.emit("wifiAck", {
+        type: "save",
+        ok: true,
+        message: "Đã lưu Wi-Fi vào NVS và đang kết nối NTP/Weather.",
+      });
+      return;
+    }
+
+    if (line === "CLEAR_WIFI_OK") {
+      this.emit("wifiAck", {
+        type: "clear",
+        ok: true,
+        message: "Đã xóa cấu hình Wi-Fi trên ESP32-S3.",
+      });
+      return;
+    }
+
+    if (line === "ERROR:INVALID_WIFI") {
+      this.emit("wifiAck", {
+        type: "save",
+        ok: false,
+        message: "SSID/mật khẩu Wi-Fi không hợp lệ.",
+      });
       return;
     }
 
@@ -594,8 +582,16 @@ export class MacroDeckSerialClient {
     });
   }
 
+  public async sendCommand(command: string): Promise<void> {
+    await this.sendLine(command);
+  }
+
   public async handshake(): Promise<void> {
     await this.sendLine("HELLO");
+  }
+
+  public async setConfigMode(enabled: boolean): Promise<void> {
+    await this.sendLine(`CFG_MODE|${enabled ? 1 : 0}`);
   }
 
   public async ping(): Promise<void> {
@@ -611,18 +607,78 @@ export class MacroDeckSerialClient {
     await this.sendLine("MEDIA");
   }
 
+  public async setBrightness(value0To255: number): Promise<void> {
+    const clamped = Math.max(15, Math.min(255, Math.round(value0To255)));
+    await this.sendLine(`BRIGHT|${clamped}`);
+  }
+
+  public async setWeatherCoords(lat: number, lon: number): Promise<void> {
+    await this.sendLine(`SET_WEATHER|${lat.toFixed(4)}|${lon.toFixed(4)}`);
+  }
+
+  public async setTitleConfig(title: string, footer: string): Promise<void> {
+    const safeTitle = title.replace(/[|\r\n]/g, " ").trim() || "MACRO DECK";
+    const safeFooter = footer.replace(/[|\r\n]/g, " ").trim() || "CONTROL CENTER";
+    await this.sendLine(`TITLE|${safeTitle}|${safeFooter}`);
+  }
+
+  public async setWeatherConfig(flags: WeatherDisplayFlags): Promise<void> {
+    const b = (v: boolean | undefined, fallback = true) =>
+      (v ?? fallback) ? 1 : 0;
+    await this.sendLine(
+      `WCFG|${b(flags.showWeatherTemp)}|${b(flags.showWeatherHumidity)}|${b(
+        flags.showWeatherForecast
+      )}|${b(flags.showWeatherClock)}|${b(flags.showWeatherDate)}|${b(
+        flags.showWeatherFooter
+      )}`
+    );
+  }
+
+  public async setWifiConfig(ssid: string, password: string): Promise<void> {
+    const cleanSsid = ssid.replace(/[\r\n|]/g, "").trim();
+    const cleanPass = password.replace(/[\r\n]/g, "");
+    if (!cleanSsid) {
+      throw new Error("Vui lòng nhập tên Wi-Fi (SSID).");
+    }
+    await this.sendLine(`WIFI|${cleanSsid}|${cleanPass}`);
+  }
+
+  public async clearWifiConfig(): Promise<void> {
+    await this.sendLine("CLEAR_WIFI");
+  }
+
+  public async setDisplayConfig(options?: SyncClockOptions): Promise<void> {
+    const saved = loadSavedDisplayClockOptions();
+    const layout = options?.layout ?? saved.layout ?? "dashboard";
+    const clockFormat = options?.clockFormat ?? saved.clockFormat ?? "24h";
+    const dateFormat = options?.dateFormat ?? saved.dateFormat ?? "DD/MM/YYYY";
+    const showClock = options?.showClock ?? saved.showClock ?? true;
+    const showSeconds = options?.showSeconds ?? saved.showSeconds ?? false;
+    const showWifi = options?.showWifi ?? saved.showWifi ?? true;
+    const showBattery = options?.showBattery ?? saved.showBattery ?? true;
+    const temperatureUnit =
+      options?.temperatureUnit ?? saved.temperatureUnit ?? "C";
+
+    await this.sendLine(
+      `CFG|${layout}|${clockFormat}|${dateFormat}|${showClock ? 1 : 0}|${
+        showSeconds ? 1 : 0
+      }|${showWifi ? 1 : 0}|${showBattery ? 1 : 0}|${temperatureUnit}`
+    );
+  }
+
   public async syncClock(
     now = new Date(),
     options?: SyncClockOptions
   ): Promise<void> {
     const pad = (n: number) => String(n).padStart(2, "0");
-    const layout: DisplayLayoutType = options?.layout ?? "dashboard";
-    const showClock = options?.showClock ?? true;
-    const showSeconds = options?.showSeconds ?? true;
-    const showWifi = options?.showWifi ?? true;
-    const showBattery = options?.showBattery ?? true;
-    const clockFormat = options?.clockFormat ?? "24h";
-    const dateFormat = options?.dateFormat ?? "DD/MM/YYYY";
+    const saved = loadSavedDisplayClockOptions();
+    const layout = options?.layout ?? saved.layout ?? "dashboard";
+    const showClock = options?.showClock ?? saved.showClock ?? true;
+    const showSeconds = options?.showSeconds ?? saved.showSeconds ?? false;
+    const showWifi = options?.showWifi ?? saved.showWifi ?? true;
+    const showBattery = options?.showBattery ?? saved.showBattery ?? true;
+    const clockFormat = options?.clockFormat ?? saved.clockFormat ?? "24h";
+    const dateFormat = options?.dateFormat ?? saved.dateFormat ?? "DD/MM/YYYY";
 
     let timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}${
       showSeconds ? `:${pad(now.getSeconds())}` : ""
@@ -669,11 +725,12 @@ export class MacroDeckSerialClient {
   }
 
   public async setKeyConfig(config: KeyConfig): Promise<void> {
-    const safeLabel = config.label.replace(/[\r\n|]/g, " ").trim();
-    const safeValue = config.value.replace(/[\r\n|]/g, " ").trim();
-    await this.sendLine(
-      `SET_KEY|${config.index}|${config.type}|${safeValue}|${safeLabel}`
-    );
+    const safeAction = config.action.replace(/[\r\n|]/g, " ").trim();
+    await this.sendLine(`SET_KEY|${config.index}|${safeAction}`);
+  }
+
+  public async setEncoderConfig(config: EncoderConfig): Promise<void> {
+    await this.sendLine(`SET_ENC|${config.cw}|${config.ccw}|${config.sw}`);
   }
 
   public rgbaToRgb565LittleEndian(

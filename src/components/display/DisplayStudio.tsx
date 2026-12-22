@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import {
   CalendarDays,
   Clock3,
+  CloudSun,
+  Droplets,
   LayoutDashboard,
   Monitor,
   RotateCcw,
@@ -20,16 +22,16 @@ import {
 import {
   macroDeckSerial,
   type ConnectionStatus,
-  type DisplayLayoutType,
 } from "@/lib/macroDeckSerial";
 
-type LayoutType = LayoutTypeAlias;
-type LayoutTypeAlias = DisplayLayoutType;
+type LayoutType = "dashboard" | "minimal" | "system" | "weather";
+type TemperatureUnit = "C" | "F";
 
 type DisplayConfig = {
   layout: LayoutType;
   title: string;
   subtitle: string;
+  // Clock / Dashboard / Minimal / System elements
   showClock: boolean;
   showSeconds: boolean;
   showDate: boolean;
@@ -38,6 +40,14 @@ type DisplayConfig = {
   showWifi: boolean;
   showBattery: boolean;
   showKeyCount: boolean;
+  // Weather layout elements
+  showWeatherTemp: boolean;
+  showWeatherHumidity: boolean;
+  showWeatherForecast: boolean;
+  showWeatherClock: boolean;
+  showWeatherDate: boolean;
+  showWeatherFooter: boolean;
+  temperatureUnit: TemperatureUnit;
   clockFormat: "24h" | "12h";
   dateFormat: "DD/MM/YYYY" | "MM/DD/YYYY" | "YYYY-MM-DD";
 };
@@ -56,69 +66,50 @@ const defaultConfig: DisplayConfig = {
   showWifi: true,
   showBattery: true,
   showKeyCount: true,
+  showWeatherTemp: true,
+  showWeatherHumidity: true,
+  showWeatherForecast: true,
+  showWeatherClock: true,
+  showWeatherDate: true,
+  showWeatherFooter: true,
+  temperatureUnit: "C",
   clockFormat: "24h",
   dateFormat: "DD/MM/YYYY",
 };
 
-function hasSavedLocalConfig(): boolean {
-  try {
-    return localStorage.getItem(STORAGE_KEY) !== null;
-  } catch {
-    return false;
-  }
-}
-
 function loadConfig(): DisplayConfig {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-
     if (!raw) return defaultConfig;
-
     const saved = JSON.parse(raw);
+    const validLayouts: LayoutType[] = [
+      "dashboard",
+      "minimal",
+      "system",
+      "weather",
+    ];
+    const layout: LayoutType = validLayouts.includes(saved.layout)
+      ? saved.layout
+      : "dashboard";
+    const temperatureUnit: TemperatureUnit =
+      saved.temperatureUnit === "F" ? "F" : "C";
 
     return {
       ...defaultConfig,
       ...saved,
+      layout,
+      temperatureUnit,
       showSeconds: saved.showSeconds ?? false,
+      showWeatherTemp: saved.showWeatherTemp ?? true,
+      showWeatherHumidity: saved.showWeatherHumidity ?? true,
+      showWeatherForecast: saved.showWeatherForecast ?? true,
+      showWeatherClock: saved.showWeatherClock ?? saved.showClock ?? true,
+      showWeatherDate: saved.showWeatherDate ?? saved.showDate ?? true,
+      showWeatherFooter: saved.showWeatherFooter ?? saved.showFooter ?? true,
     };
   } catch {
     return defaultConfig;
   }
-}
-
-function applyAgentDisplayPatch(
-  base: DisplayConfig,
-  rawDisplay: unknown
-): DisplayConfig {
-  if (!rawDisplay || typeof rawDisplay !== "object") return base;
-  const d = rawDisplay as Record<string, unknown>;
-  const layout: LayoutType =
-    d.layout === "minimal" || d.layout === "system" || d.layout === "dashboard"
-      ? d.layout
-      : base.layout;
-  const clockFormat: "24h" | "12h" =
-    d.clockFormat === "12h" || d.clockFormat === "24h"
-      ? d.clockFormat
-      : base.clockFormat;
-  const dateFormat: DisplayConfig["dateFormat"] =
-    d.dateFormat === "MM/DD/YYYY" ||
-    d.dateFormat === "YYYY-MM-DD" ||
-    d.dateFormat === "DD/MM/YYYY"
-      ? d.dateFormat
-      : base.dateFormat;
-
-  return {
-    ...base,
-    layout,
-    clockFormat,
-    dateFormat,
-    showClock: typeof d.showClock === "boolean" ? d.showClock : base.showClock,
-    showSeconds:
-      typeof d.showSeconds === "boolean" ? d.showSeconds : base.showSeconds,
-    showWifi: typeof d.showWifi === "boolean" ? d.showWifi : base.showWifi,
-    showBattery:
-      typeof d.showBattery === "boolean" ? d.showBattery : base.showBattery,
-  };
 }
 
 function getDateString(format: DisplayConfig["dateFormat"], now = new Date()) {
@@ -126,14 +117,8 @@ function getDateString(format: DisplayConfig["dateFormat"], now = new Date()) {
   const month = String(now.getMonth() + 1).padStart(2, "0");
   const year = now.getFullYear();
 
-  if (format === "MM/DD/YYYY") {
-    return `${month}/${day}/${year}`;
-  }
-
-  if (format === "YYYY-MM-DD") {
-    return `${year}-${month}-${day}`;
-  }
-
+  if (format === "MM/DD/YYYY") return `${month}/${day}/${year}`;
+  if (format === "YYYY-MM-DD") return `${year}-${month}-${day}`;
   return `${day}/${month}/${year}`;
 }
 
@@ -176,7 +161,6 @@ function PeriodIndicator({ period }: { period: string }) {
       ) : (
         <Moon size={15} strokeWidth={2.5} className="text-[#3ecf8e]" />
       )}
-
       <span className="text-[9px] font-medium tracking-wider text-[#3ecf8e]">
         {period}
       </span>
@@ -186,7 +170,6 @@ function PeriodIndicator({ period }: { period: string }) {
 
 function PeriodLabel({ period }: { period: string }) {
   if (!period) return null;
-
   return (
     <span className="mt-0.5 text-[clamp(7px,1.5vw,9px)] font-medium tracking-[0.2em] text-[#898989]">
       {period}
@@ -249,20 +232,22 @@ function ScreenPreview({
     const update = () => {
       const now = new Date();
       const result = getTimeString(config.clockFormat, config.showSeconds, now);
-
       setTime(result.time);
       setPeriod(result.period);
       setDate(getDateString(config.dateFormat, now));
     };
 
     update();
-
     const timer = window.setInterval(update, 1000);
-
     return () => window.clearInterval(timer);
   }, [config.clockFormat, config.showSeconds, config.dateFormat]);
 
   const is12Hour = config.clockFormat === "12h";
+  const baseCelsius = 29;
+  const previewTemp =
+    config.temperatureUnit === "F"
+      ? String(Math.round((baseCelsius * 9) / 5 + 32))
+      : String(baseCelsius);
 
   return (
     <div className="mx-auto w-full max-w-[480px]">
@@ -282,7 +267,6 @@ function ScreenPreview({
                         isConnected ? "bg-[#3ecf8e]" : "bg-[#898989]"
                       }`}
                     />
-
                     <span className="truncate text-[clamp(7px,1.8vw,10px)] font-medium tracking-[0.12em] text-[#fafafa]">
                       {config.title || "MACRO DECK"}
                     </span>
@@ -290,7 +274,6 @@ function ScreenPreview({
 
                   <div className="flex items-center gap-2">
                     {is12Hour && <PeriodIndicator period={period} />}
-
                     <div className="flex items-center gap-2 text-[#898989]">
                       {config.showWifi && <Wifi size={12} />}
                       {config.showBattery && <Zap size={12} />}
@@ -304,7 +287,6 @@ function ScreenPreview({
                       <div className="text-[clamp(18px,5vw,34px)] font-normal tracking-tight text-[#3ecf8e]">
                         {time}
                       </div>
-
                       {is12Hour && <PeriodLabel period={period} />}
                     </div>
                   )}
@@ -322,7 +304,6 @@ function ScreenPreview({
                         <div className="mb-1 text-[clamp(6px,1.4vw,8px)] text-[#898989]">
                           DEVICE
                         </div>
-
                         <div
                           className={`flex items-center gap-1 text-[clamp(7px,1.7vw,10px)] ${
                             isConnected ? "text-[#3ecf8e]" : "text-[#b4b4b4]"
@@ -343,7 +324,6 @@ function ScreenPreview({
                         <div className="mb-1 text-[clamp(6px,1.4vw,8px)] text-[#898989]">
                           MACRO KEYS
                         </div>
-
                         <div className="text-[clamp(7px,1.7vw,10px)] text-[#b4b4b4]">
                           06 ACTIVE
                         </div>
@@ -357,7 +337,6 @@ function ScreenPreview({
                     <span className="truncate">
                       {config.subtitle || "CONTROL CENTER"}
                     </span>
-
                     <span>ESP32-S3</span>
                   </div>
                 )}
@@ -388,7 +367,6 @@ function ScreenPreview({
                       <div className="text-[clamp(24px,7vw,44px)] tracking-tight text-[#3ecf8e]">
                         {time}
                       </div>
-
                       {is12Hour && <PeriodLabel period={period} />}
                     </div>
                   )}
@@ -429,11 +407,9 @@ function ScreenPreview({
                       <div className="mb-1 text-[clamp(6px,1.4vw,8px)] text-[#898989]">
                         LOCAL TIME
                       </div>
-
                       <div className="text-[clamp(17px,4.5vw,28px)] text-[#3ecf8e]">
                         {time}
                       </div>
-
                       {is12Hour && <PeriodLabel period={period} />}
                     </div>
                   )}
@@ -472,6 +448,73 @@ function ScreenPreview({
                 )}
               </>
             )}
+
+            {/* WEATHER */}
+            {config.layout === "weather" && (
+              <>
+                <div className="flex items-center justify-between border-b border-[#2e2e2e] pb-[4%]">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <CloudSun size={13} className="shrink-0 text-[#3ecf8e]" />
+                    <span className="truncate text-[clamp(7px,1.8vw,10px)] tracking-[0.12em] text-[#fafafa]">
+                      {config.title || "MACRO DECK"}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {is12Hour && <PeriodIndicator period={period} />}
+                    {config.showWeatherClock && (
+                      <span className="text-[clamp(7px,1.6vw,9px)] text-[#898989]">
+                        {time}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex min-h-0 flex-1 flex-col justify-center gap-2 py-[4%]">
+                  {(config.showWeatherTemp || config.showWeatherHumidity) && (
+                    <div className="grid grid-cols-2 gap-2">
+                      {config.showWeatherTemp && (
+                        <div className="rounded border border-[#393939] bg-[#242424] p-[7%]">
+                          <div className="mb-1 text-[clamp(6px,1.4vw,8px)] text-[#898989]">
+                            TEMPERATURE ({config.temperatureUnit})
+                          </div>
+                          <div className="text-[clamp(16px,4.5vw,26px)] text-[#3ecf8e]">
+                            {previewTemp}°{config.temperatureUnit}
+                          </div>
+                        </div>
+                      )}
+
+                      {config.showWeatherHumidity && (
+                        <div className="rounded border border-[#393939] bg-[#242424] p-[7%]">
+                          <div className="mb-1 flex items-center gap-1 text-[clamp(6px,1.4vw,8px)] text-[#898989]">
+                            <Droplets size={9} />
+                            HUMIDITY
+                          </div>
+                          <div className="text-[clamp(16px,4.5vw,26px)] text-cyan-300">
+                            72%
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {config.showWeatherForecast && (
+                    <div className="rounded border border-[#2e2e2e] bg-[#191919] px-2.5 py-2 text-[clamp(7px,1.6vw,9px)] text-[#b4b4b4]">
+                      PARTLY · BRIGHT &amp; MILD
+                    </div>
+                  )}
+                </div>
+
+                {config.showWeatherFooter && (
+                  <div className="flex items-center justify-between border-t border-[#2e2e2e] pt-[3%] text-[clamp(6px,1.4vw,8px)] tracking-[0.1em] text-[#898989]">
+                    <span className="truncate">
+                      {config.subtitle || "FORECAST"}
+                    </span>
+                    {config.showWeatherDate && <span>{date}</span>}
+                  </div>
+                )}
+              </>
+            )}
           </div>
         </div>
 
@@ -479,7 +522,6 @@ function ScreenPreview({
           <span className="text-[9px] tracking-[0.1em] text-[#898989]">
             ST7789 DISPLAY
           </span>
-
           <span className="font-mono text-[9px] text-[#b4b4b4]">
             320 × 240 PX
           </span>
@@ -489,53 +531,41 @@ function ScreenPreview({
   );
 }
 
+function sanitizeSerialText(input: string, fallback: string) {
+  const cleaned = input.replace(/[|\r\n]/g, " ").trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
 export default function DisplayStudio() {
   const [config, setConfig] = useState<DisplayConfig>(defaultConfig);
   const [loaded, setLoaded] = useState(false);
   const [saved, setSaved] = useState(true);
+  const [settingsTab, setSettingsTab] = useState<"clock" | "weather">("clock");
 
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(() =>
     macroDeckSerial.getStatus()
   );
-  const [autoSyncClock, setAutoSyncClock] = useState(true);
+  const [autoSyncClock, setAutoSyncClock] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [syncNote, setSyncNote] = useState("Ready");
+  const [syncNote, setSyncNote] = useState("Ready (Wi-Fi NTP)");
 
   const configRef = useRef(config);
   configRef.current = config;
 
   const isConnected = connectionStatus === "connected";
+  const isWeatherLayout = config.layout === "weather";
 
   useEffect(() => {
-    let active = true;
-    const hadLocal = hasSavedLocalConfig();
-    const localCfg = loadConfig();
-    setConfig(localCfg);
+    const initial = loadConfig();
+    setConfig(initial);
+    setSettingsTab(initial.layout === "weather" ? "weather" : "clock");
     setLoaded(true);
-
-    void macroDeckSerial.getAgentConfig().then((agentCfg) => {
-      if (!active || !agentCfg) return;
-      if (!hadLocal && agentCfg.display) {
-        const merged = applyAgentDisplayPatch(localCfg, agentCfg.display);
-        setConfig(merged);
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-        } catch {
-          // ignore
-        }
-      }
-    });
-
-    return () => {
-      active = false;
-    };
   }, []);
 
   useEffect(() => {
     const offStatus = macroDeckSerial.on("status", (nextStatus) => {
       setConnectionStatus(nextStatus);
     });
-
     return () => {
       offStatus();
     };
@@ -574,52 +604,77 @@ export default function DisplayStudio() {
     setSaved(false);
   }
 
-  async function syncDisplayToAgent(cfg: DisplayConfig): Promise<boolean> {
-    return macroDeckSerial.syncAgentConfig({
-      display: {
-        layout: cfg.layout,
-        showClock: cfg.showClock,
-        showSeconds: cfg.showSeconds,
-        showWifi: cfg.showWifi,
-        showBattery: cfg.showBattery,
-        clockFormat: cfg.clockFormat,
-        dateFormat: cfg.dateFormat,
-      },
-    });
+  function handleSelectLayout(layout: LayoutType) {
+    setSettingsTab(layout === "weather" ? "weather" : "clock");
+    updateConfig({ layout });
   }
 
   async function pushDisplayToDevice(cfg: DisplayConfig) {
-    const agentSynced = await syncDisplayToAgent(cfg);
-
     if (
       !macroDeckSerial.isSupported() ||
       macroDeckSerial.getStatus() !== "connected"
     ) {
-      setSyncNote(
-        agentSynced
-          ? "Saved to agent config.json (device offline)"
-          : "Device offline (saved locally)"
-      );
+      setSyncNote("Device offline (saved locally)");
       return;
     }
 
     setSyncing(true);
     try {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+      } catch {
+        // ignore storage errors
+      }
+
+      const serialWithRaw = macroDeckSerial as unknown as {
+        sendRaw?: (cmd: string) => Promise<void>;
+        sendCommand?: (cmd: string) => Promise<void>;
+      };
+      const sendCmd = async (cmd: string) => {
+        if (typeof serialWithRaw.sendCommand === "function") {
+          await serialWithRaw.sendCommand(cmd);
+        } else if (typeof serialWithRaw.sendRaw === "function") {
+          await serialWithRaw.sendRaw(cmd);
+        } else {
+          await macroDeckSerial.sendLine(cmd);
+        }
+      };
+
+      const safeTitle = sanitizeSerialText(cfg.title, "MACRO DECK");
+      const safeFooter = sanitizeSerialText(cfg.subtitle, "CONTROL CENTER");
+      const showClockVal =
+        cfg.layout === "weather" ? cfg.showWeatherClock : cfg.showClock;
+
+      const cfgCmd = `CFG|${cfg.layout}|${cfg.clockFormat}|${cfg.dateFormat}|${
+        showClockVal ? 1 : 0
+      }|${cfg.showSeconds ? 1 : 0}|${cfg.showWifi ? 1 : 0}|${
+        cfg.showBattery ? 1 : 0
+      }|${cfg.temperatureUnit}`;
+
+      const wcfgCmd = `WCFG|${cfg.showWeatherTemp ? 1 : 0}|${
+        cfg.showWeatherHumidity ? 1 : 0
+      }|${cfg.showWeatherForecast ? 1 : 0}|${cfg.showWeatherClock ? 1 : 0}|${
+        cfg.showWeatherDate ? 1 : 0
+      }|${cfg.showWeatherFooter ? 1 : 0}`;
+
+      const titleCmd = `TITLE|${safeTitle}|${safeFooter}`;
+
+      await sendCmd(titleCmd);
+      await sendCmd(wcfgCmd);
+      await sendCmd(cfgCmd);
+      await sendCmd(`TEMP_UNIT|${cfg.temperatureUnit}`);
+
       await macroDeckSerial.setDashboardMode();
       await macroDeckSerial.syncClock(new Date(), {
         layout: cfg.layout,
-        showClock: cfg.showClock,
+        showClock: showClockVal,
         showSeconds: cfg.showSeconds,
         showWifi: cfg.showWifi,
         showBattery: cfg.showBattery,
         clockFormat: cfg.clockFormat,
         dateFormat: cfg.dateFormat,
       });
-      setSyncNote(
-        agentSynced
-          ? `${cfg.layout} synced to ESP32 & agent`
-          : `${cfg.layout} clock synced`
-      );
+      setSyncNote(`${cfg.layout} (°${cfg.temperatureUnit}) pushed`);
     } catch (error) {
       setSyncNote(
         error instanceof Error ? error.message : "Failed to push display"
@@ -631,9 +686,10 @@ export default function DisplayStudio() {
 
   function saveConfig() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+      const latestConfig = configRef.current;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(latestConfig));
       setSaved(true);
-      void pushDisplayToDevice(config);
+      void pushDisplayToDevice(latestConfig);
     } catch {
       window.alert("Could not save display configuration.");
     }
@@ -643,8 +699,9 @@ export default function DisplayStudio() {
     if (!window.confirm("Reset the display configuration to default?")) {
       return;
     }
-
+    configRef.current = defaultConfig;
     setConfig(defaultConfig);
+    setSettingsTab("clock");
     setSaved(false);
   }
 
@@ -655,11 +712,9 @@ export default function DisplayStudio() {
           <div className="mb-2 text-[10px] font-medium tracking-[0.16em] text-[#898989]">
             DISPLAY CUSTOMIZATION
           </div>
-
           <h1 className="text-[25px] font-normal tracking-tight text-[#fafafa]">
             Display Studio
           </h1>
-
           <p className="mt-1.5 text-xs text-[#898989]">
             Design your dashboard and customize the device screen.
           </p>
@@ -705,7 +760,6 @@ export default function DisplayStudio() {
 
           <div>
             <div className="text-xs text-[#fafafa]">ESP32-S3 · ST7789</div>
-
             <div className="mt-0.5 text-[10px] text-[#898989]">
               Landscape · 320 × 240 · SPI ·{" "}
               {isConnected ? "CONNECTED" : "OFFLINE"}
@@ -740,7 +794,6 @@ export default function DisplayStudio() {
               <h2 className="text-sm font-medium text-[#fafafa]">
                 Live preview
               </h2>
-
               <p className="mt-1 text-[10px] text-[#898989]">
                 Preview updates as you edit.
               </p>
@@ -778,17 +831,42 @@ export default function DisplayStudio() {
 
         {/* SETTINGS */}
         <section className="rounded-xl border border-[#2e2e2e] bg-[#121212] p-5">
-          <div className="mb-5 flex items-center gap-2">
-            <SlidersHorizontal size={16} className="text-[#3ecf8e]" />
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <SlidersHorizontal size={16} className="text-[#3ecf8e]" />
+              <div>
+                <h2 className="text-sm font-medium text-[#fafafa]">
+                  Display settings
+                </h2>
+                <p className="mt-1 text-[10px] text-[#898989]">
+                  Configure your dashboard elements.
+                </p>
+              </div>
+            </div>
 
-            <div>
-              <h2 className="text-sm font-medium text-[#fafafa]">
-                Display settings
-              </h2>
-
-              <p className="mt-1 text-[10px] text-[#898989]">
-                Configure your dashboard elements.
-              </p>
+            <div className="inline-flex rounded-lg border border-[#2e2e2e] bg-[#181818] p-0.5 text-[10px]">
+              <button
+                type="button"
+                onClick={() => setSettingsTab("clock")}
+                className={`rounded-md px-2.5 py-1 transition ${
+                  settingsTab === "clock"
+                    ? "bg-[#3ecf8e]/15 text-[#3ecf8e]"
+                    : "text-[#898989] hover:text-[#fafafa]"
+                }`}
+              >
+                Time
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsTab("weather")}
+                className={`rounded-md px-2.5 py-1 transition ${
+                  settingsTab === "weather"
+                    ? "bg-[#3ecf8e]/15 text-[#3ecf8e]"
+                    : "text-[#898989] hover:text-[#fafafa]"
+                }`}
+              >
+                Weather
+              </button>
             </div>
           </div>
 
@@ -797,7 +875,7 @@ export default function DisplayStudio() {
               Dashboard layout
             </label>
 
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {[
                 {
                   id: "dashboard" as LayoutType,
@@ -814,6 +892,11 @@ export default function DisplayStudio() {
                   label: "System",
                   icon: Settings2,
                 },
+                {
+                  id: "weather" as LayoutType,
+                  label: "Weather",
+                  icon: CloudSun,
+                },
               ].map((layout) => {
                 const Icon = layout.icon;
                 const active = config.layout === layout.id;
@@ -822,7 +905,7 @@ export default function DisplayStudio() {
                   <button
                     type="button"
                     key={layout.id}
-                    onClick={() => updateConfig({ layout: layout.id })}
+                    onClick={() => handleSelectLayout(layout.id)}
                     className={`flex flex-col items-center gap-2 rounded-lg border px-2 py-3 transition ${
                       active
                         ? "border-[#3ecf8e] bg-[#3ecf8e]/[0.07] text-[#3ecf8e]"
@@ -842,7 +925,6 @@ export default function DisplayStudio() {
               <label className="mb-2 block text-[11px] text-[#b4b4b4]">
                 Display title
               </label>
-
               <input
                 className="md-input text-xs"
                 value={config.title}
@@ -856,7 +938,6 @@ export default function DisplayStudio() {
               <label className="mb-2 block text-[11px] text-[#b4b4b4]">
                 Footer text
               </label>
-
               <input
                 className="md-input text-xs"
                 value={config.subtitle}
@@ -869,124 +950,209 @@ export default function DisplayStudio() {
             </div>
           </div>
 
-          <div className="mt-5 border-t border-[#2e2e2e] pt-4">
-            <div className="mb-1 flex items-center gap-2">
-              <Clock3 size={14} className="text-[#898989]" />
+          {settingsTab === "clock" && !isWeatherLayout && (
+            <div className="mt-5 border-t border-[#2e2e2e] pt-4">
+              <div className="mb-1 flex items-center gap-2">
+                <Clock3 size={14} className="text-[#898989]" />
+                <span className="text-xs font-medium text-[#fafafa]">
+                  Time and date
+                </span>
+              </div>
 
-              <span className="text-xs font-medium text-[#fafafa]">
-                Time and date
+              <div className="grid grid-cols-2 gap-3 pt-3">
+                <div>
+                  <label className="mb-2 block text-[10px] text-[#898989]">
+                    Clock format
+                  </label>
+                  <select
+                    value={config.clockFormat}
+                    onChange={(event) =>
+                      updateConfig({
+                        clockFormat: event.target.value as "24h" | "12h",
+                      })
+                    }
+                    className="md-input text-xs"
+                  >
+                    <option value="24h">24-hour</option>
+                    <option value="12h">12-hour</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-2 block text-[10px] text-[#898989]">
+                    Date format
+                  </label>
+                  <select
+                    value={config.dateFormat}
+                    onChange={(event) =>
+                      updateConfig({
+                        dateFormat: event.target
+                          .value as DisplayConfig["dateFormat"],
+                      })
+                    }
+                    className="md-input text-xs"
+                  >
+                    <option value="DD/MM/YYYY">DD/MM/YYYY</option>
+                    <option value="MM/DD/YYYY">MM/DD/YYYY</option>
+                    <option value="YYYY-MM-DD">YYYY-MM-DD</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-5 border-t border-[#2e2e2e] pt-4">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {settingsTab === "weather" ? (
+                  <CloudSun size={14} className="text-[#3ecf8e]" />
+                ) : (
+                  <Settings2 size={14} className="text-[#898989]" />
+                )}
+                <span className="text-xs font-medium text-[#fafafa]">
+                  {settingsTab === "weather"
+                    ? "Visible elements · Weather"
+                    : "Visible elements · Time"}
+                </span>
+              </div>
+              <span className="text-[10px] text-[#898989]">
+                {settingsTab === "weather" ? "Weather mode" : "Clock mode"}
               </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 pt-3">
-              <div>
-                <label className="mb-2 block text-[10px] text-[#898989]">
-                  Clock format
-                </label>
+            {settingsTab === "weather" ? (
+              <>
+                <div className="mb-3 flex items-center justify-between rounded-lg border border-[#2e2e2e] bg-[#181818] px-3 py-2.5">
+                  <div>
+                    <div className="text-xs text-[#fafafa]">
+                      Temperature unit
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-[#898989]">
+                      Switch between Celsius (°C) and Fahrenheit (°F)
+                    </div>
+                  </div>
 
-                <select
-                  value={config.clockFormat}
-                  onChange={(event) =>
-                    updateConfig({
-                      clockFormat: event.target.value as "24h" | "12h",
-                    })
-                  }
-                  className="md-input text-xs"
-                >
-                  <option value="24h">24-hour</option>
-                  <option value="12h">12-hour</option>
-                </select>
+                  <div className="inline-flex rounded-md border border-[#393939] bg-[#121212] p-0.5 text-[10px]">
+                    {(["C", "F"] as TemperatureUnit[]).map((unit) => (
+                      <button
+                        key={unit}
+                        type="button"
+                        onClick={() => updateConfig({ temperatureUnit: unit })}
+                        className={`rounded px-2.5 py-1 transition ${
+                          config.temperatureUnit === unit
+                            ? "bg-[#3ecf8e]/20 text-[#3ecf8e]"
+                            : "text-[#898989] hover:text-[#fafafa]"
+                        }`}
+                      >
+                        °{unit}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="divide-y divide-[#2e2e2e]">
+                  <Toggle
+                    label="Temperature card"
+                    description="Show current temperature (°C / °F)"
+                    checked={config.showWeatherTemp}
+                    onChange={(value) =>
+                      updateConfig({ showWeatherTemp: value })
+                    }
+                  />
+                  <Toggle
+                    label="Humidity card"
+                    description="Show relative humidity (%)"
+                    checked={config.showWeatherHumidity}
+                    onChange={(value) =>
+                      updateConfig({ showWeatherHumidity: value })
+                    }
+                  />
+                  <Toggle
+                    label="Forecast line"
+                    description="Show weather condition and forecast text"
+                    checked={config.showWeatherForecast}
+                    onChange={(value) =>
+                      updateConfig({ showWeatherForecast: value })
+                    }
+                  />
+                  <Toggle
+                    label="Header clock"
+                    description="Show compact time in the top bar"
+                    checked={config.showWeatherClock}
+                    onChange={(value) =>
+                      updateConfig({ showWeatherClock: value })
+                    }
+                  />
+                  <Toggle
+                    label="Date"
+                    description="Show current date in the footer bar"
+                    checked={config.showWeatherDate}
+                    onChange={(value) =>
+                      updateConfig({ showWeatherDate: value })
+                    }
+                  />
+                  <Toggle
+                    label="Footer"
+                    description="Show footer label"
+                    checked={config.showWeatherFooter}
+                    onChange={(value) =>
+                      updateConfig({ showWeatherFooter: value })
+                    }
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="divide-y divide-[#2e2e2e]">
+                <Toggle
+                  label="Clock"
+                  description="Display the current time"
+                  checked={config.showClock}
+                  onChange={(value) => updateConfig({ showClock: value })}
+                />
+                <Toggle
+                  label="Show seconds"
+                  description="Display seconds alongside the clock"
+                  checked={config.showSeconds}
+                  onChange={(value) => updateConfig({ showSeconds: value })}
+                />
+                <Toggle
+                  label="Date"
+                  description="Display the current date"
+                  checked={config.showDate}
+                  onChange={(value) => updateConfig({ showDate: value })}
+                />
+                <Toggle
+                  label="Device status"
+                  description="Show connection state"
+                  checked={config.showStatus}
+                  onChange={(value) => updateConfig({ showStatus: value })}
+                />
+                <Toggle
+                  label="Footer"
+                  description="Show footer label"
+                  checked={config.showFooter}
+                  onChange={(value) => updateConfig({ showFooter: value })}
+                />
+                <Toggle
+                  label="Wi-Fi indicator"
+                  description="Show a Wi-Fi status icon"
+                  checked={config.showWifi}
+                  onChange={(value) => updateConfig({ showWifi: value })}
+                />
+                <Toggle
+                  label="Battery indicator"
+                  description="Show a power indicator"
+                  checked={config.showBattery}
+                  onChange={(value) => updateConfig({ showBattery: value })}
+                />
+                <Toggle
+                  label="Key count"
+                  description="Show the number of physical keys"
+                  checked={config.showKeyCount}
+                  onChange={(value) => updateConfig({ showKeyCount: value })}
+                />
               </div>
-
-              <div>
-                <label className="mb-2 block text-[10px] text-[#898989]">
-                  Date format
-                </label>
-
-                <select
-                  value={config.dateFormat}
-                  onChange={(event) =>
-                    updateConfig({
-                      dateFormat: event.target
-                        .value as DisplayConfig["dateFormat"],
-                    })
-                  }
-                  className="md-input text-xs"
-                >
-                  <option value="DD/MM/YYYY">DD/MM/YYYY</option>
-                  <option value="MM/DD/YYYY">MM/DD/YYYY</option>
-                  <option value="YYYY-MM-DD">YYYY-MM-DD</option>
-                </select>
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-5 border-t border-[#2e2e2e] pt-4">
-            <div className="mb-2 flex items-center gap-2">
-              <Settings2 size={14} className="text-[#898989]" />
-
-              <span className="text-xs font-medium text-[#fafafa]">
-                Visible elements
-              </span>
-            </div>
-
-            <div className="divide-y divide-[#2e2e2e]">
-              <Toggle
-                label="Clock"
-                description="Display the current time"
-                checked={config.showClock}
-                onChange={(value) => updateConfig({ showClock: value })}
-              />
-
-              <Toggle
-                label="Show seconds"
-                description="Display seconds alongside the clock"
-                checked={config.showSeconds}
-                onChange={(value) => updateConfig({ showSeconds: value })}
-              />
-
-              <Toggle
-                label="Date"
-                description="Display the current date"
-                checked={config.showDate}
-                onChange={(value) => updateConfig({ showDate: value })}
-              />
-
-              <Toggle
-                label="Device status"
-                description="Show connection state"
-                checked={config.showStatus}
-                onChange={(value) => updateConfig({ showStatus: value })}
-              />
-
-              <Toggle
-                label="Footer"
-                description="Show footer label"
-                checked={config.showFooter}
-                onChange={(value) => updateConfig({ showFooter: value })}
-              />
-
-              <Toggle
-                label="Wi-Fi indicator"
-                description="Show a Wi-Fi status icon"
-                checked={config.showWifi}
-                onChange={(value) => updateConfig({ showWifi: value })}
-              />
-
-              <Toggle
-                label="Battery indicator"
-                description="Show a power indicator"
-                checked={config.showBattery}
-                onChange={(value) => updateConfig({ showBattery: value })}
-              />
-
-              <Toggle
-                label="Key count"
-                description="Show the number of physical keys"
-                checked={config.showKeyCount}
-                onChange={(value) => updateConfig({ showKeyCount: value })}
-              />
-            </div>
+            )}
           </div>
 
           <div className="mt-5 flex items-center justify-between border-t border-[#2e2e2e] pt-4">

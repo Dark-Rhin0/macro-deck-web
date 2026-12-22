@@ -8,10 +8,12 @@ import {
   Monitor,
   Music2,
   Plus,
+  Power,
   RotateCcw,
   Save,
   Send,
   Settings2,
+  Sun,
   Type,
   Volume2,
   X,
@@ -19,13 +21,16 @@ import {
 import {
   macroDeckSerial,
   type ConnectionStatus,
-  type KeyActionType as SerialKeyActionType,
+  type KeyActionName,
+  type KeyConfig as SerialKeyConfig,
 } from "@/lib/macroDeckSerial";
 
 type ActionType =
   | "shortcut"
   | "text"
   | "media"
+  | "power"
+  | "brightness"
   | "application"
   | "none";
 
@@ -37,6 +42,8 @@ type KeyConfig = {
   shortcut: string[];
   text: string;
   mediaAction: string;
+  powerAction: "shutdown";
+  brightnessAction: "brt_up" | "brt_down";
   application: string;
 };
 
@@ -51,6 +58,8 @@ const defaultConfigs: KeyConfig[] = [
     shortcut: ["CTRL", "C"],
     text: "",
     mediaAction: "play_pause",
+    powerAction: "shutdown",
+    brightnessAction: "brt_up",
     application: "",
   },
   {
@@ -61,16 +70,20 @@ const defaultConfigs: KeyConfig[] = [
     shortcut: ["CTRL", "V"],
     text: "",
     mediaAction: "play_pause",
+    powerAction: "shutdown",
+    brightnessAction: "brt_up",
     application: "",
   },
   {
     id: 3,
-    name: "Play / Pause",
+    name: "Mute",
     icon: "music",
     action: "media",
     shortcut: [],
     text: "",
-    mediaAction: "play_pause",
+    mediaAction: "mute",
+    powerAction: "shutdown",
+    brightnessAction: "brt_up",
     application: "",
   },
   {
@@ -81,26 +94,32 @@ const defaultConfigs: KeyConfig[] = [
     shortcut: [],
     text: "",
     mediaAction: "volume_up",
+    powerAction: "shutdown",
+    brightnessAction: "brt_up",
     application: "",
   },
   {
     id: 5,
-    name: "Type Text",
-    icon: "type",
-    action: "text",
+    name: "Shutdown",
+    icon: "power",
+    action: "power",
     shortcut: [],
-    text: "Hello World!",
-    mediaAction: "play_pause",
+    text: "",
+    mediaAction: "mute",
+    powerAction: "shutdown",
+    brightnessAction: "brt_up",
     application: "",
   },
   {
     id: 6,
-    name: "Unassigned",
-    icon: "plus",
-    action: "none",
+    name: "Brightness +",
+    icon: "sun",
+    action: "brightness",
     shortcut: [],
     text: "",
-    mediaAction: "play_pause",
+    mediaAction: "mute",
+    powerAction: "shutdown",
+    brightnessAction: "brt_up",
     application: "",
   },
 ];
@@ -110,6 +129,8 @@ const iconOptions = [
   { value: "keyboard", label: "Keyboard", Icon: Keyboard },
   { value: "music", label: "Music", Icon: Music2 },
   { value: "volume", label: "Volume", Icon: Volume2 },
+  { value: "power", label: "Power", Icon: Power },
+  { value: "sun", label: "Brightness", Icon: Sun },
   { value: "type", label: "Text", Icon: Type },
   { value: "monitor", label: "Monitor", Icon: Monitor },
   { value: "settings", label: "Settings", Icon: Settings2 },
@@ -179,22 +200,32 @@ const actionOptions: {
   {
     value: "shortcut",
     label: "Keyboard shortcut",
-    description: "Send a key or key combination",
-  },
-  {
-    value: "text",
-    label: "Type text",
-    description: "Type predefined text",
+    description: "HID shortcut (CTRL+V, CTRL+C)",
   },
   {
     value: "media",
-    label: "Media control",
-    description: "Control playback and volume",
+    label: "Media / Volume control",
+    description: "HID Consumer Control (volume & mute)",
+  },
+  {
+    value: "power",
+    label: "System power",
+    description: "HID System Power Off (shutdown)",
+  },
+  {
+    value: "brightness",
+    label: "TFT backlight PWM",
+    description: "Adjust ESP32-S3 TFT_LED brightness",
+  },
+  {
+    value: "text",
+    label: "Type text (UI note)",
+    description: "Saved locally; firmware HID currently supports shortcuts/media/power",
   },
   {
     value: "application",
-    label: "Application",
-    description: "Configure an application launch action",
+    label: "Application (UI note)",
+    description: "Saved locally; no background agent is used",
   },
   {
     value: "none",
@@ -204,12 +235,17 @@ const actionOptions: {
 ];
 
 const mediaOptions = [
-  { value: "play_pause", label: "Play / Pause" },
-  { value: "next_track", label: "Next track" },
-  { value: "previous_track", label: "Previous track" },
   { value: "volume_up", label: "Volume up" },
   { value: "volume_down", label: "Volume down" },
   { value: "mute", label: "Mute / Unmute" },
+  { value: "play_pause", label: "Play / Pause (maps to Mute on v2)" },
+  { value: "next_track", label: "Next track (maps to Vol+ on v2)" },
+  { value: "previous_track", label: "Previous track (maps to Vol- on v2)" },
+];
+
+const brightnessOptions = [
+  { value: "brt_up", label: "Brightness + (TFT PWM)" },
+  { value: "brt_down", label: "Brightness - (TFT PWM)" },
 ];
 
 function getIcon(iconName: string) {
@@ -220,13 +256,20 @@ function getActionLabel(config: KeyConfig) {
   switch (config.action) {
     case "shortcut":
       return config.shortcut.join(" + ") || "No shortcut";
-    case "text":
-      return config.text || "Empty text";
     case "media":
       return (
         mediaOptions.find((item) => item.value === config.mediaAction)
           ?.label ?? "Media control"
       );
+    case "power":
+      return "Shutdown (HID Power Off)";
+    case "brightness":
+      return (
+        brightnessOptions.find((item) => item.value === config.brightnessAction)
+          ?.label ?? "Brightness"
+      );
+    case "text":
+      return config.text || "Empty text";
     case "application":
       return config.application || "No application";
     default:
@@ -234,51 +277,51 @@ function getActionLabel(config: KeyConfig) {
   }
 }
 
-function mapKeyConfigToSerial(config: KeyConfig): {
-  index: number;
-  label: string;
-  type: SerialKeyActionType;
-  value: string;
-} {
+function mapKeyConfigToSerial(config: KeyConfig): SerialKeyConfig {
   const index = config.id - 1;
+  let action: KeyActionName = "NONE";
 
   switch (config.action) {
-    case "shortcut":
-      return {
-        index,
-        label: config.name,
-        type: "SHORTCUT",
-        value: config.shortcut.join("+"),
-      };
-    case "text":
-      return {
-        index,
-        label: config.name,
-        type: "TEXT",
-        value: config.text,
-      };
-    case "media":
-      return {
-        index,
-        label: config.name,
-        type: "CMD",
-        value: `MEDIA:${config.mediaAction.toUpperCase()}`,
-      };
-    case "application":
-      return {
-        index,
-        label: config.name,
-        type: "CMD",
-        value: `APP:${config.application}`,
-      };
+    case "shortcut": {
+      const keys = config.shortcut.map((k) => k.toUpperCase());
+      if (keys.includes("CTRL") && keys.includes("V")) {
+        action = "PASTE";
+      } else if (keys.includes("CTRL") && keys.includes("C")) {
+        action = "COPY";
+      } else {
+        action = "NONE";
+      }
+      break;
+    }
+    case "media": {
+      if (config.mediaAction === "volume_up" || config.mediaAction === "next_track") {
+        action = "VOL_UP";
+      } else if (
+        config.mediaAction === "volume_down" ||
+        config.mediaAction === "previous_track"
+      ) {
+        action = "VOL_DOWN";
+      } else {
+        action = "MUTE";
+      }
+      break;
+    }
+    case "power":
+      action = "SHUTDOWN";
+      break;
+    case "brightness":
+      action = config.brightnessAction === "brt_down" ? "BRT_DOWN" : "BRT_UP";
+      break;
     default:
-      return {
-        index,
-        label: config.name,
-        type: "CMD",
-        value: "NONE",
-      };
+      action = "NONE";
+      break;
   }
+
+  return {
+    index,
+    label: config.name,
+    action,
+  };
 }
 
 function loadConfigs(): KeyConfig[] {
@@ -299,6 +342,9 @@ function loadConfigs(): KeyConfig[] {
       shortcut: Array.isArray(parsed[index]?.shortcut)
         ? parsed[index].shortcut
         : defaultConfig.shortcut,
+      powerAction: "shutdown",
+      brightnessAction:
+        parsed[index]?.brightnessAction === "brt_down" ? "brt_down" : "brt_up",
     }));
   } catch {
     return defaultConfigs;
@@ -368,7 +414,10 @@ export default function KeyConfigurator() {
   }
 
   async function syncConfigsToDevice(targetConfigs: KeyConfig[]) {
-    if (!macroDeckSerial.isSupported() || macroDeckSerial.getStatus() !== "connected") {
+    if (
+      !macroDeckSerial.isSupported() ||
+      macroDeckSerial.getStatus() !== "connected"
+    ) {
       setSyncNote("Local configuration · Not synchronized with hardware");
       return;
     }
@@ -378,7 +427,7 @@ export default function KeyConfigurator() {
       for (const cfg of targetConfigs) {
         await macroDeckSerial.setKeyConfig(mapKeyConfigToSerial(cfg));
       }
-      setSyncNote("Synchronized with ESP32-S3");
+      setSyncNote("Synchronized with ESP32-S3 (HID NVS)");
     } catch (error) {
       setSyncNote(
         error instanceof Error ? error.message : "Failed to sync keys"
@@ -432,7 +481,7 @@ export default function KeyConfigurator() {
             Key Configurator
           </h1>
           <p className="mt-1.5 text-xs text-[#898989]">
-            Assign shortcuts, commands and actions to your physical keys.
+            Assign TinyUSB HID shortcuts, volume, power, and TFT backlight actions.
           </p>
         </div>
 
@@ -475,10 +524,12 @@ export default function KeyConfigurator() {
           </div>
           <div>
             <div className="text-xs text-[#fafafa]">
-              ESP32-S3 · 6-key profile
+              ESP32-S3 · 6-key HID profile
             </div>
             <div className="mt-0.5 text-[10px] text-[#898989]">
-              {isConnected ? syncNote : "Local configuration · Not synchronized with hardware"}
+              {isConnected
+                ? syncNote
+                : "Local configuration · Not synchronized with hardware"}
               {lastTrigger ? ` · Last press: ${lastTrigger}` : ""}
             </div>
           </div>
@@ -616,7 +667,7 @@ export default function KeyConfigurator() {
               <label className="mb-2 block text-[11px] text-[#b4b4b4]">
                 Key icon
               </label>
-              <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
+              <div className="grid grid-cols-5 gap-2 sm:grid-cols-10">
                 {iconOptions.map(({ value, label, Icon }) => {
                   const active = currentConfig.icon === value;
 
@@ -738,30 +789,8 @@ export default function KeyConfigurator() {
                   })}
                 </div>
                 <p className="mt-2 text-[10px] text-[#898989]">
-                  Select multiple keys to create a combination, for example
-                  CTRL + V.
+                  Firmware v2 maps CTRL+C -&gt; COPY and CTRL+V -&gt; PASTE.
                 </p>
-              </div>
-            )}
-
-            {currentConfig.action === "text" && (
-              <div>
-                <label className="mb-2 block text-[11px] text-[#b4b4b4]">
-                  Text content
-                </label>
-                <textarea
-                  value={currentConfig.text}
-                  onChange={(event) =>
-                    updateConfig({ text: event.target.value })
-                  }
-                  rows={5}
-                  maxLength={1000}
-                  placeholder="Enter the text that this key should type..."
-                  className="md-input resize-y text-xs"
-                />
-                <div className="mt-1 text-right text-[10px] text-[#898989]">
-                  {currentConfig.text.length} / 1000
-                </div>
               </div>
             )}
 
@@ -786,6 +815,60 @@ export default function KeyConfigurator() {
               </div>
             )}
 
+            {currentConfig.action === "power" && (
+              <div className="rounded-lg border border-[#393939] bg-[#242424]/40 p-4 text-[11px] text-[#b4b4b4]">
+                Sends <span className="font-mono text-[#3ecf8e]">SHUTDOWN</span>{" "}
+                (USB HID System Power Off). Make sure your OS power button policy
+                allows shutdown.
+              </div>
+            )}
+
+            {currentConfig.action === "brightness" && (
+              <div>
+                <label className="mb-2 block text-[11px] text-[#b4b4b4]">
+                  Brightness action
+                </label>
+                <select
+                  value={currentConfig.brightnessAction}
+                  onChange={(event) =>
+                    updateConfig({
+                      brightnessAction: event.target.value as
+                        | "brt_up"
+                        | "brt_down",
+                    })
+                  }
+                  className="md-input text-xs"
+                >
+                  {brightnessOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {currentConfig.action === "text" && (
+              <div>
+                <label className="mb-2 block text-[11px] text-[#b4b4b4]">
+                  Text content
+                </label>
+                <textarea
+                  value={currentConfig.text}
+                  onChange={(event) =>
+                    updateConfig({ text: event.target.value })
+                  }
+                  rows={5}
+                  maxLength={1000}
+                  placeholder="Enter the text that this key should type..."
+                  className="md-input resize-y text-xs"
+                />
+                <div className="mt-1 text-right text-[10px] text-[#898989]">
+                  {currentConfig.text.length} / 1000
+                </div>
+              </div>
+            )}
+
             {currentConfig.action === "application" && (
               <div>
                 <label className="mb-2 block text-[11px] text-[#b4b4b4]">
@@ -800,10 +883,8 @@ export default function KeyConfigurator() {
                   placeholder="e.g. notepad.exe"
                 />
                 <p className="mt-2 text-[10px] leading-5 text-[#898989]">
-                  This records the application target. Launching an application
-                  will require a compatible desktop-side service or firmware
-                  integration; a browser cannot freely launch arbitrary
-                  Windows executables.
+                  Stored locally only. Without a desktop agent, firmware HID
+                  cannot launch arbitrary PC executables.
                 </p>
               </div>
             )}
@@ -849,7 +930,7 @@ export default function KeyConfigurator() {
             </p>
           </div>
           <span className="font-mono text-[10px] text-[#898989]">
-            JSON-READY
+            HID-READY
           </span>
         </div>
 
