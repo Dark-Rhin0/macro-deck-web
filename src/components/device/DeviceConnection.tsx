@@ -14,7 +14,9 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  getSavedComPort,
   macroDeckSerial,
+  normalizeComPort,
   type ConnectionStatus,
   type DeviceInfo as SerialDeviceInfo,
 } from "@/lib/macroDeckSerial";
@@ -59,11 +61,17 @@ export default function DeviceConnection() {
       : "Connect your Macro Deck using USB."
   );
   const [logs, setLogs] = useState<string[]>([]);
-  const [portName, setPortName] = useState(() =>
-    macroDeckSerial.getStatus() === "connected"
-      ? "USB Serial Device"
-      : "Unknown USB device"
+  const [comPortInput, setComPortInput] = useState<string>(
+    () => getSavedComPort() ?? ""
   );
+  const [savingPort, setSavingPort] = useState(false);
+
+  const normalizedSavedPort = normalizeComPort(comPortInput);
+  const portName = normalizedSavedPort
+    ? normalizedSavedPort
+    : status === "connected"
+      ? "USB Serial Device"
+      : "Unknown USB device";
 
   function addLog(text: string) {
     const timestamp = new Date().toLocaleTimeString("vi-VN");
@@ -74,19 +82,27 @@ export default function DeviceConnection() {
   }
 
   useEffect(() => {
+    let active = true;
+
+    void macroDeckSerial.getAgentConfig().then((cfg) => {
+      if (!active || !cfg) return;
+      if (typeof cfg.port === "string" && cfg.port.trim().length > 0) {
+        const normalized = normalizeComPort(cfg.port) ?? "";
+        setComPortInput(normalized);
+      }
+    });
+
     const offStatus = macroDeckSerial.on("status", (nextStatus, error) => {
       setStatus(nextStatus);
 
       if (nextStatus === "connecting") {
         setDevice(null);
-        setPortName("USB Serial Device");
         setMessage("Waiting for USB device selection...");
         addLog("Requesting USB serial port...");
         return;
       }
 
       if (nextStatus === "connected") {
-        setPortName("USB Serial Device");
         setMessage("USB connected. Waiting for device identification...");
         addLog(`Serial port opened at ${BAUD_RATE} baud.`);
         return;
@@ -100,7 +116,6 @@ export default function DeviceConnection() {
       }
 
       setDevice(null);
-      setPortName("Unknown USB device");
       setMessage(error ?? "Device disconnected.");
       addLog("USB connection closed.");
     });
@@ -126,12 +141,32 @@ export default function DeviceConnection() {
     });
 
     return () => {
+      active = false;
       offStatus();
       offDevice();
       offLine();
       offPong();
     };
   }, []);
+
+  async function saveAgentComPort(value: string) {
+    setSavingPort(true);
+    try {
+      const { port, synced } = await macroDeckSerial.setComPort(value);
+      setComPortInput(port ?? "");
+      addLog(
+        port
+          ? synced
+            ? `Saved COM port ${port} to agent config.json.`
+            : `Saved COM port ${port} locally (helper offline).`
+          : synced
+            ? "Cleared COM port in agent config.json."
+            : "Cleared COM port locally (helper offline)."
+      );
+    } finally {
+      setSavingPort(false);
+    }
+  }
 
   async function connectDevice() {
     if (!macroDeckSerial.isSupported()) {
@@ -144,6 +179,9 @@ export default function DeviceConnection() {
     }
 
     try {
+      if (normalizedSavedPort) {
+        await macroDeckSerial.syncAgentConfig({ port: normalizedSavedPort });
+      }
       await macroDeckSerial.connect(BAUD_RATE);
       addLog("Sending device handshake...");
     } catch (error) {
@@ -276,7 +314,36 @@ export default function DeviceConnection() {
           </div>
         </div>
 
-        <div className="mt-5 border-t border-[#2e2e2e] pt-4">
+        {/* AGENT COM PORT FOR BACKGROUND RESUME */}
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#2e2e2e] pt-4">
+          <label
+            htmlFor="agent-com-port"
+            className="text-[11px] text-[#898989]"
+          >
+            Background agent COM port:
+          </label>
+          <input
+            id="agent-com-port"
+            type="text"
+            value={comPortInput}
+            onChange={(e) => setComPortInput(e.target.value.toUpperCase())}
+            placeholder="e.g. COM5"
+            className="h-8 w-28 rounded-md border border-[#393939] bg-[#0d0d0d] px-2.5 font-mono text-[11px] text-[#fafafa] outline-none focus:border-[#3ecf8e]"
+          />
+          <button
+            type="button"
+            disabled={savingPort}
+            onClick={() => void saveAgentComPort(comPortInput)}
+            className="md-button-ghost h-8 text-[11px]"
+          >
+            {savingPort ? "Saving..." : "Save to agent"}
+          </button>
+          <span className="text-[10px] text-[#898989]">
+            Used by agent.py to reopen the port after you close the web app.
+          </span>
+        </div>
+
+        <div className="mt-4 border-t border-[#2e2e2e] pt-4">
           <div className="flex items-start gap-2">
             <CircleAlert
               size={14}
@@ -359,7 +426,9 @@ export default function DeviceConnection() {
             <div className="flex items-center justify-between border-b border-[#2e2e2e] pb-3">
               <span className="text-[11px] text-[#898989]">Device port</span>
 
-              <span className="text-[11px] text-[#b4b4b4]">{portName}</span>
+              <span className="font-mono text-[11px] text-[#b4b4b4]">
+                {portName}
+              </span>
             </div>
 
             <div className="flex items-center justify-between border-b border-[#2e2e2e] pb-3">

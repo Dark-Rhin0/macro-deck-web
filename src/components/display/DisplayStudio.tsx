@@ -20,9 +20,11 @@ import {
 import {
   macroDeckSerial,
   type ConnectionStatus,
+  type DisplayLayoutType,
 } from "@/lib/macroDeckSerial";
 
-type LayoutType = "dashboard" | "minimal" | "system";
+type LayoutType = LayoutTypeAlias;
+type LayoutTypeAlias = DisplayLayoutType;
 
 type DisplayConfig = {
   layout: LayoutType;
@@ -58,6 +60,14 @@ const defaultConfig: DisplayConfig = {
   dateFormat: "DD/MM/YYYY",
 };
 
+function hasSavedLocalConfig(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
 function loadConfig(): DisplayConfig {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -74,6 +84,41 @@ function loadConfig(): DisplayConfig {
   } catch {
     return defaultConfig;
   }
+}
+
+function applyAgentDisplayPatch(
+  base: DisplayConfig,
+  rawDisplay: unknown
+): DisplayConfig {
+  if (!rawDisplay || typeof rawDisplay !== "object") return base;
+  const d = rawDisplay as Record<string, unknown>;
+  const layout: LayoutType =
+    d.layout === "minimal" || d.layout === "system" || d.layout === "dashboard"
+      ? d.layout
+      : base.layout;
+  const clockFormat: "24h" | "12h" =
+    d.clockFormat === "12h" || d.clockFormat === "24h"
+      ? d.clockFormat
+      : base.clockFormat;
+  const dateFormat: DisplayConfig["dateFormat"] =
+    d.dateFormat === "MM/DD/YYYY" ||
+    d.dateFormat === "YYYY-MM-DD" ||
+    d.dateFormat === "DD/MM/YYYY"
+      ? d.dateFormat
+      : base.dateFormat;
+
+  return {
+    ...base,
+    layout,
+    clockFormat,
+    dateFormat,
+    showClock: typeof d.showClock === "boolean" ? d.showClock : base.showClock,
+    showSeconds:
+      typeof d.showSeconds === "boolean" ? d.showSeconds : base.showSeconds,
+    showWifi: typeof d.showWifi === "boolean" ? d.showWifi : base.showWifi,
+    showBattery:
+      typeof d.showBattery === "boolean" ? d.showBattery : base.showBattery,
+  };
 }
 
 function getDateString(format: DisplayConfig["dateFormat"], now = new Date()) {
@@ -462,8 +507,28 @@ export default function DisplayStudio() {
   const isConnected = connectionStatus === "connected";
 
   useEffect(() => {
-    setConfig(loadConfig());
+    let active = true;
+    const hadLocal = hasSavedLocalConfig();
+    const localCfg = loadConfig();
+    setConfig(localCfg);
     setLoaded(true);
+
+    void macroDeckSerial.getAgentConfig().then((agentCfg) => {
+      if (!active || !agentCfg) return;
+      if (!hadLocal && agentCfg.display) {
+        const merged = applyAgentDisplayPatch(localCfg, agentCfg.display);
+        setConfig(merged);
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -486,6 +551,8 @@ export default function DisplayStudio() {
           layout: cfg.layout,
           showClock: cfg.showClock,
           showSeconds: cfg.showSeconds,
+          showWifi: cfg.showWifi,
+          showBattery: cfg.showBattery,
           clockFormat: cfg.clockFormat,
           dateFormat: cfg.dateFormat,
         });
@@ -507,12 +574,32 @@ export default function DisplayStudio() {
     setSaved(false);
   }
 
+  async function syncDisplayToAgent(cfg: DisplayConfig): Promise<boolean> {
+    return macroDeckSerial.syncAgentConfig({
+      display: {
+        layout: cfg.layout,
+        showClock: cfg.showClock,
+        showSeconds: cfg.showSeconds,
+        showWifi: cfg.showWifi,
+        showBattery: cfg.showBattery,
+        clockFormat: cfg.clockFormat,
+        dateFormat: cfg.dateFormat,
+      },
+    });
+  }
+
   async function pushDisplayToDevice(cfg: DisplayConfig) {
+    const agentSynced = await syncDisplayToAgent(cfg);
+
     if (
       !macroDeckSerial.isSupported() ||
       macroDeckSerial.getStatus() !== "connected"
     ) {
-      setSyncNote("Device offline (saved locally)");
+      setSyncNote(
+        agentSynced
+          ? "Saved to agent config.json (device offline)"
+          : "Device offline (saved locally)"
+      );
       return;
     }
 
@@ -523,10 +610,16 @@ export default function DisplayStudio() {
         layout: cfg.layout,
         showClock: cfg.showClock,
         showSeconds: cfg.showSeconds,
+        showWifi: cfg.showWifi,
+        showBattery: cfg.showBattery,
         clockFormat: cfg.clockFormat,
         dateFormat: cfg.dateFormat,
       });
-      setSyncNote(`${cfg.layout} clock synced`);
+      setSyncNote(
+        agentSynced
+          ? `${cfg.layout} synced to ESP32 & agent`
+          : `${cfg.layout} clock synced`
+      );
     } catch (error) {
       setSyncNote(
         error instanceof Error ? error.message : "Failed to push display"

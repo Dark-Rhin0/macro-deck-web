@@ -214,6 +214,7 @@ def main() -> int:
                     force_weather_send = True
 
                 last_tick = time.monotonic()
+                last_req_time_sync = 0.0
                 while True:
                     now_mono = time.monotonic()
                     w_cfg = cfg.get("weather") or {}
@@ -257,7 +258,13 @@ def main() -> int:
 
                     while ser.in_waiting:
                         line = ser.readline().decode("utf-8", errors="replace").strip()
-                        if line.startswith("KEY|"):
+                        if line == "REQ_TIME":
+                            now_req = time.monotonic()
+                            if now_req - last_req_time_sync >= 1.5:
+                                last_req_time_sync = now_req
+                                cfg = load_config(cfg_path, cfg)
+                                send_line(ser, build_time_cmd(dt.datetime.now(), cfg))
+                        elif line.startswith("KEY|"):
                             handle_key_event(line, cfg, ser)
                         elif line:
                             print(f"[esp32] {line}", flush=True)

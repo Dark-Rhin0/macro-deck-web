@@ -15,6 +15,7 @@ import {
   Send,
   AlertCircle,
   CheckCircle2,
+  Clock,
 } from "lucide-react";
 import {
   macroDeckSerial,
@@ -537,12 +538,40 @@ export default function MediaLibrary() {
       );
       await macroDeckSerial.setMediaMode();
       await macroDeckSerial.sendCanvasFrame(canvas);
-      setNotice(`Sent "${item.name}" to ESP32-S3 display.`);
+      setNotice(
+        item.type === "gif"
+          ? `Sent first frame of "${item.name}" to ESP32-S3 display.`
+          : `Sent "${item.name}" to ESP32-S3 display.`
+      );
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
           : "Failed to send media frame to ESP32-S3."
+      );
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function handleBackToClock() {
+    if (!isConnected) {
+      setError("ESP32-S3 is not connected. Open Device Connection first.");
+      return;
+    }
+
+    setError("");
+    setNotice("");
+    setSending(true);
+
+    try {
+      await macroDeckSerial.setDashboardMode();
+      setNotice("Switched ESP32-S3 back to clock dashboard.");
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Failed to switch back to dashboard."
       );
     } finally {
       setSending(false);
@@ -588,6 +617,16 @@ export default function MediaLibrary() {
           >
             {isConnected ? "ESP32-S3 Connected" : "Device Offline"}
           </span>
+
+          <button
+            type="button"
+            onClick={() => void handleBackToClock()}
+            disabled={!isConnected || sending}
+            className="md-button-ghost text-[11px]"
+          >
+            <Clock size={13} />
+            Clock mode
+          </button>
 
           <input
             id="media-file-input"

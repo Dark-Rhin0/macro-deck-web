@@ -1,9 +1,9 @@
 {
-  "port": null,
+  "port": "COM7",
   "baudrate": 2000000,
   "display": {
-    "layout": "dashboard",
-    "clockFormat": "24h",
+    "layout": "minimal",
+    "clockFormat": "12h",
     "dateFormat": "DD/MM/YYYY",
     "showClock": true,
     "showSeconds": false,
@@ -18,8 +18,23 @@
     "cacheFile": "weather_cache.json"
   },
   "keys": {
-    "0": { "action": "hotkey", "keys": ["ctrl", "c"] },
-    "1": { "action": "hotkey", "keys": ["ctrl", "v"] },
-    "2": { "action": "device_cmd", "command": "DASH" }
+    "0": {
+      "action": "hotkey",
+      "keys": [
+        "ctrl",
+        "c"
+      ]
+    },
+    "1": {
+      "action": "hotkey",
+      "keys": [
+        "ctrl",
+        "v"
+      ]
+    },
+    "2": {
+      "action": "device_cmd",
+      "command": "DASH"
+    }
   }
 }

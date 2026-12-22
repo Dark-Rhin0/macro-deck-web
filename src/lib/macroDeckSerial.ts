@@ -96,6 +96,7 @@ const DEFAULT_HEIGHT = 240;
 const DEFAULT_BAND_ROWS = 8;
 const DEFAULT_HELPER_URL = "http://127.0.0.1:47890";
 const COM_PORT_STORAGE_KEY = "macrodeck_com_port";
+const DISPLAY_CONFIG_STORAGE_KEY = "macro-deck-display-config-v1";
 
 export function normalizeComPort(port?: string | null): string | null {
   if (typeof port !== "string") return null;
@@ -128,6 +129,26 @@ export function setSavedComPort(port?: string | null): string | null {
   return normalized;
 }
 
+function loadSavedDisplayClockOptions(): SyncClockOptions {
+  if (typeof localStorage === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(DISPLAY_CONFIG_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<SyncClockOptions>;
+    return {
+      layout: parsed.layout,
+      showClock: parsed.showClock,
+      showSeconds: parsed.showSeconds,
+      showWifi: parsed.showWifi,
+      showBattery: parsed.showBattery,
+      clockFormat: parsed.clockFormat,
+      dateFormat: parsed.dateFormat,
+    };
+  } catch {
+    return {};
+  }
+}
+
 export class MacroDeckSerialClient {
   private port: SerialPortLike | null = null;
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -142,6 +163,7 @@ export class MacroDeckSerialClient {
   private isDisconnecting = false;
   private deviceInfo: DeviceInfo | null = null;
   private lastPingSentAt = 0;
+  private lastReqTimeSyncAt = 0;
 
   private helperUrl = DEFAULT_HELPER_URL;
   private helperEnabled = true;
@@ -486,6 +508,17 @@ export class MacroDeckSerialClient {
 
   private handleLine(line: string): void {
     this.emit("line", line);
+
+    if (line === "REQ_TIME") {
+      const now = performance.now();
+      if (now - this.lastReqTimeSyncAt >= 1500) {
+        this.lastReqTimeSyncAt = now;
+        void this.syncClock(new Date(), loadSavedDisplayClockOptions()).catch(
+          () => {}
+        );
+      }
+      return;
+    }
 
     if (line.startsWith("DEVICE|")) {
       const parts = line.split("|");

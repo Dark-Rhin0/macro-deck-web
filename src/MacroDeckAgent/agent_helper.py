@@ -162,6 +162,21 @@ class AgentSupervisor:
         with self.lock:
             self._kill_locked()
 
+    def get_config(self) -> dict[str, object]:
+        with self.lock:
+            current: dict[str, object] = {}
+            if self.config_path.exists():
+                try:
+                    loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        current = loaded
+                except Exception:
+                    current = {}
+            out = dict(current)
+            out["ok"] = True
+            out["configPath"] = str(self.config_path)
+            return out
+
     def update_config(self, patch: dict[str, object]) -> dict[str, object]:
         with self.lock:
             current: dict[str, object] = {}
@@ -239,8 +254,12 @@ def make_handler(supervisor: AgentSupervisor):
             self._send_json(200, {"ok": True})
 
         def do_GET(self) -> None:
-            if self.path.split("?", 1)[0] == "/status":
+            route = self.path.split("?", 1)[0]
+            if route == "/status":
                 self._send_json(200, supervisor.status())
+                return
+            if route == "/config":
+                self._send_json(200, supervisor.get_config())
                 return
             self._send_json(404, {"ok": False, "error": "Not found"})
 
