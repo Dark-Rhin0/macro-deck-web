@@ -17,10 +17,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  getSavedComPort,
   macroDeckSerial,
-  normalizeComPort,
-  setSavedComPort,
   type ConnectionStatus,
   type DeviceInfo as SerialDeviceInfo,
 } from "@/lib/macroDeckSerial";
@@ -71,25 +68,19 @@ export default function DeviceConnection() {
   const [status, setStatus] = useState<ConnectionStatus>(() =>
     macroDeckSerial.getStatus()
   );
-
   const [device, setDevice] = useState<DeviceInfo | null>(() => {
     const existing = macroDeckSerial.getDeviceInfo();
     return existing ? mapDeviceInfo(existing) : null;
   });
-
   const [keysLocked, setKeysLocked] = useState(
     () => macroDeckSerial.getStatus() === "connected"
   );
-
   const [message, setMessage] = useState(() =>
     macroDeckSerial.getStatus() === "connected"
-      ? "ESP32-S3 successfully identified. Keys locked for web config."
+      ? "ESP32-S3 identified. Keys locked for web config."
       : "Connect your Macro Deck using USB."
   );
   const [logs, setLogs] = useState<string[]>([]);
-  const [comPortInput, setComPortInput] = useState<string>(
-    () => getSavedComPort() ?? ""
-  );
 
   const [weatherLat, setWeatherLat] = useState("10.8065");
   const [weatherLon, setWeatherLon] = useState("106.6075");
@@ -100,91 +91,67 @@ export default function DeviceConnection() {
   const [wifiSsid, setWifiSsid] = useState("");
   const [wifiPassword, setWifiPassword] = useState("");
   const [wifiStatus, setWifiStatus] = useState(
-    "Not sent. Credentials are stored in ESP32-S3 NVS only."
+    "Not sent. Stored in ESP32-S3 NVS only."
   );
   const [savingWifi, setSavingWifi] = useState(false);
 
-  const normalizedSavedPort = normalizeComPort(comPortInput);
-  const portName = normalizedSavedPort
-    ? normalizedSavedPort
-    : status === "connected"
-      ? "USB Serial Device"
-      : "Unknown USB device";
+  const portName =
+    status === "connected" ? "USB Serial Device" : "Unknown USB device";
 
   function addLog(text: string) {
     const timestamp = new Date().toLocaleTimeString("vi-VN");
-    setLogs((previous) =>
-      [`[${timestamp}] ${text}`, ...previous].slice(0, 30)
-    );
+    setLogs((prev) => [`[${timestamp}] ${text}`, ...prev].slice(0, 30));
   }
 
   useEffect(() => {
     const offStatus = macroDeckSerial.on("status", (nextStatus, error) => {
       setStatus(nextStatus);
-
       if (nextStatus === "connecting") {
         setDevice(null);
         setKeysLocked(false);
         setMessage("Waiting for USB device selection...");
         addLog("Requesting USB serial port...");
-        return;
-      }
-
-      if (nextStatus === "connected") {
-        setMessage("USB connected. Locking keys & identifying device...");
-        addLog(`Serial port opened at ${BAUD_RATE} baud.`);
-        return;
-      }
-
-      if (nextStatus === "error") {
+      } else if (nextStatus === "connected") {
+        setMessage("USB connected. Identifying device...");
+        addLog(`Opened at ${BAUD_RATE} baud.`);
+      } else if (nextStatus === "error") {
         const msg = error ?? "Connection failed.";
         setKeysLocked(false);
         setMessage(msg);
-        addLog(`Connection error: ${msg}`);
-        return;
+        addLog(`Error: ${msg}`);
+      } else {
+        setDevice(null);
+        setKeysLocked(false);
+        setMessage(error ?? "Device disconnected.");
+        addLog("USB connection closed.");
       }
-
-      setDevice(null);
-      setKeysLocked(false);
-      setMessage(error ?? "Device disconnected. Keys unlocked.");
-      addLog("USB connection closed.");
     });
 
     const offDevice = macroDeckSerial.on("deviceInfo", (info) => {
       const mapped = mapDeviceInfo(info);
       setDevice(mapped);
-      setStatus("connected");
-      setMessage("ESP32-S3 successfully identified.");
-      addLog(`Device identified: ${mapped.hardwareProfile}`);
+      setMessage("ESP32-S3 identified.");
+      addLog(`Device: ${mapped.hardwareProfile}`);
     });
 
     const offCfgMode = macroDeckSerial.on("cfgMode", (enabled) => {
       setKeysLocked(enabled);
-      addLog(
-        enabled
-          ? "Web config mode ON (buttons & encoder locked)."
-          : "Web config mode OFF (buttons & encoder active)."
-      );
     });
 
     const offLine = macroDeckSerial.on("line", (line) => {
       addLog(`RX: ${line}`);
       if (line === "WEATHER_CFG_OK") {
-        setWeatherStatus("Weather coordinates saved to ESP32-S3 NVS.");
+        setWeatherStatus("Weather coordinates saved to NVS.");
       }
     });
 
     const offPong = macroDeckSerial.on("pong", (rttMs) => {
-      addLog(`Device response: PONG (${rttMs} ms)`);
+      addLog(`PONG (${rttMs} ms)`);
     });
 
     const offWifiAck = macroDeckSerial.on("wifiAck", (ack) => {
       setWifiStatus(ack.message);
-      addLog(
-        ack.ok
-          ? `Wi-Fi ${ack.type} acknowledged: ${ack.message}`
-          : `Wi-Fi error: ${ack.message}`
-      );
+      addLog(`Wi-Fi ${ack.type}: ${ack.message}`);
     });
 
     return () => {
@@ -197,38 +164,23 @@ export default function DeviceConnection() {
     };
   }, []);
 
-  function handleSaveComPortNote(value: string) {
-    const saved = setSavedComPort(value);
-    setComPortInput(saved ?? "");
-    addLog(
-      saved ? `Saved port label ${saved} locally.` : "Cleared local port label."
-    );
-  }
-
   async function connectDevice() {
     if (!macroDeckSerial.isSupported()) {
       setStatus("error");
-      setMessage(
-        "Web Serial API is unavailable. Use Chrome or Edge on HTTPS or localhost."
-      );
-      addLog("Web Serial API is not supported.");
+      setMessage("Web Serial API unavailable. Use Chrome or Edge.");
       return;
     }
-
     try {
       await macroDeckSerial.connect(BAUD_RATE);
-      addLog("Handshake sent & CFG_MODE|1 requested.");
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : "Unknown error";
+      const msg = error instanceof Error ? error.message : "Unknown error";
       setStatus("error");
-      setMessage(errorMessage);
-      addLog(`Connection failed: ${errorMessage}`);
+      setMessage(msg);
+      addLog(`Connect failed: ${msg}`);
     }
   }
 
   async function disconnectDevice() {
-    addLog("Sending CFG_MODE|0 & disconnecting USB device...");
     await macroDeckSerial.disconnect("Device disconnected.");
   }
 
@@ -238,11 +190,7 @@ export default function DeviceConnection() {
       addLog("TX: PING");
       await macroDeckSerial.ping();
     } catch (error) {
-      addLog(
-        `Write error: ${
-          error instanceof Error ? error.message : "Unknown error"
-        }`
-      );
+      addLog(error instanceof Error ? error.message : "PING failed.");
     }
   }
 
@@ -259,36 +207,25 @@ export default function DeviceConnection() {
     try {
       addLog(`TX: SET_WEATHER|${lat.toFixed(4)}|${lon.toFixed(4)}`);
       await macroDeckSerial.setWeatherCoords(lat, lon);
-      setWeatherStatus("Sent coordinates. Waiting for WEATHER_CFG_OK...");
+      setWeatherStatus("Sent coordinates.");
     } catch (error) {
-      const msg = error instanceof Error ? error.message : "Failed to send.";
-      setWeatherStatus(msg);
+      setWeatherStatus(error instanceof Error ? error.message : "Failed.");
     }
   }
 
   async function handleSwitchWeatherLayout() {
-      if (status !== "connected") return;
-
-      const unit = getSavedTemperatureUnit();
-      const cmd = `CFG|weather|24h|DD/MM/YYYY|1|1|1|1|${unit}`;
-
-      try {
-        addLog("TX: MEDIA_STOP");
-        await macroDeckSerial.stopMedia().catch(() => {});
-
-        addLog(`TX: ${cmd}`);
-        await macroDeckSerial.sendCommand(cmd);
-
-        await macroDeckSerial.setDashboardMode();
-        addLog("Switched ESP32-S3 to Weather layout.");
-      } catch (error) {
-        addLog(
-          `Layout switch error: ${
-            error instanceof Error ? error.message : "Unknown error"
-          }`
-        );
-      }
+    if (status !== "connected") return;
+    const unit = getSavedTemperatureUnit();
+    const cmd = `CFG|weather|24h|DD/MM/YYYY|1|1|1|1|${unit}`;
+    try {
+      await macroDeckSerial.stopMedia().catch(() => {});
+      addLog(`TX: ${cmd}`);
+      await macroDeckSerial.sendCommand(cmd);
+      await macroDeckSerial.setDashboardMode();
+    } catch (error) {
+      addLog(error instanceof Error ? error.message : "Layout switch failed.");
     }
+  }
 
   async function handleSaveWifi() {
     if (status !== "connected") return;
@@ -297,17 +234,14 @@ export default function DeviceConnection() {
       setWifiStatus("Please enter a Wi-Fi SSID.");
       return;
     }
-
     setSavingWifi(true);
     try {
       addLog(`TX: WIFI|${cleanSsid}|***`);
       await macroDeckSerial.setWifiConfig(cleanSsid, wifiPassword);
       setWifiPassword("");
-      setWifiStatus("Sent WIFI| command. Waiting for WIFI_OK...");
+      setWifiStatus("Sent WIFI command.");
     } catch (error) {
-      const msg = error instanceof Error ? error.message : "Failed to send Wi-Fi.";
-      setWifiStatus(msg);
-      addLog(`Wi-Fi write error: ${msg}`);
+      setWifiStatus(error instanceof Error ? error.message : "Failed.");
     } finally {
       setSavingWifi(false);
     }
@@ -315,18 +249,15 @@ export default function DeviceConnection() {
 
   async function handleClearWifi() {
     if (status !== "connected") return;
-
     setSavingWifi(true);
     try {
       addLog("TX: CLEAR_WIFI");
       await macroDeckSerial.clearWifiConfig();
       setWifiSsid("");
       setWifiPassword("");
-      setWifiStatus("Sent CLEAR_WIFI. Waiting for CLEAR_WIFI_OK...");
+      setWifiStatus("Cleared Wi-Fi.");
     } catch (error) {
-      const msg = error instanceof Error ? error.message : "Failed to clear Wi-Fi.";
-      setWifiStatus(msg);
-      addLog(`Wi-Fi clear error: ${msg}`);
+      setWifiStatus(error instanceof Error ? error.message : "Failed.");
     } finally {
       setSavingWifi(false);
     }
@@ -335,11 +266,9 @@ export default function DeviceConnection() {
   const statusColor =
     status === "connected"
       ? "text-[#3ecf8e]"
-      : status === "connecting"
-        ? "text-[#b4b4b4]"
-        : status === "error"
-          ? "text-red-400"
-          : "text-[#898989]";
+      : status === "error"
+        ? "text-red-400"
+        : "text-[#898989]";
 
   const StatusIcon =
     status === "connected"
@@ -356,13 +285,11 @@ export default function DeviceConnection() {
         <div className="mb-2 text-[10px] font-medium tracking-[0.16em] text-[#898989]">
           HARDWARE MANAGEMENT
         </div>
-
         <h1 className="text-[25px] font-normal tracking-tight text-[#fafafa]">
           Device Connection
         </h1>
-
         <p className="mt-1.5 text-xs text-[#898989]">
-          Direct USB Serial + TinyUSB HID firmware. PC brightness uses host events (PC_BRT|UP/DOWN).
+          Direct USB Serial + TinyUSB HID firmware.
         </p>
       </div>
 
@@ -396,9 +323,7 @@ export default function DeviceConnection() {
                 Web Serial API · {BAUD_RATE.toLocaleString()} baud
               </div>
 
-              <div
-                className={`mt-2 flex items-center gap-1.5 text-[11px] ${statusColor}`}
-              >
+              <div className={`mt-2 flex items-center gap-1.5 text-[11px] ${statusColor}`}>
                 <StatusIcon size={13} />
                 {status === "connected"
                   ? "Device identified"
@@ -432,7 +357,6 @@ export default function DeviceConnection() {
                   <Zap size={14} />
                   Test connection
                 </button>
-
                 <button
                   type="button"
                   onClick={() => void handleSwitchWeatherLayout()}
@@ -442,7 +366,6 @@ export default function DeviceConnection() {
                   <CloudSun size={14} />
                   Weather UI
                 </button>
-
                 <button
                   type="button"
                   onClick={disconnectDevice}
@@ -455,38 +378,11 @@ export default function DeviceConnection() {
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#2e2e2e] pt-4">
-          <label
-            htmlFor="local-com-port"
-            className="text-[11px] text-[#898989]"
-          >
-            Port label:
-          </label>
-          <input
-            id="local-com-port"
-            type="text"
-            value={comPortInput}
-            onChange={(e) => setComPortInput(e.target.value.toUpperCase())}
-            placeholder="e.g. COM5"
-            className="h-8 w-28 rounded-md border border-[#393939] bg-[#0d0d0d] px-2.5 font-mono text-[11px] text-[#fafafa] outline-none focus:border-[#3ecf8e]"
-          />
-          <button
-            type="button"
-            onClick={() => handleSaveComPortNote(comPortInput)}
-            className="md-button-ghost h-8 text-[11px]"
-          >
-            Save label
-          </button>
-          <span className="text-[10px] text-[#898989]">
-            Browser remembers the actual USB port via Web Serial permission.
-          </span>
-        </div>
-
         <div className="mt-4 border-t border-[#2e2e2e] pt-4">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-medium text-[#fafafa]">
               <CloudSun size={14} className="text-[#3ecf8e]" />
-              Wi-Fi Weather Location (lat / lon)
+              Wi-Fi Weather Location
             </div>
             <div className="flex flex-wrap gap-1.5">
               {WEATHER_PRESETS.map((preset) => (
@@ -533,7 +429,7 @@ export default function DeviceConnection() {
           <div className="mb-2.5 flex items-center gap-2">
             <Wifi size={14} className="text-[#3ecf8e]" />
             <span className="text-xs font-medium text-[#fafafa]">
-              Wi-Fi for NTP &amp; Weather (saved in ESP32-S3 NVS)
+              Wi-Fi (ESP32-S3 NVS)
             </span>
           </div>
 
@@ -575,20 +471,12 @@ export default function DeviceConnection() {
               Clear Wi-Fi
             </button>
           </div>
-
-          <p className="mt-2 text-[10px] text-[#898989]">
-            {wifiStatus} (Avoid | in password; not written to SD config.json.)
-          </p>
+          <p className="mt-2 text-[10px] text-[#898989]">{wifiStatus}</p>
         </div>
 
-        <div className="mt-4 border-t border-[#2e2e2e] pt-4">
-          <div className="flex items-start gap-2">
-            <CircleAlert
-              size={14}
-              className="mt-0.5 shrink-0 text-[#898989]"
-            />
-            <p className="text-[11px] leading-5 text-[#898989]">{message}</p>
-          </div>
+        <div className="mt-4 flex items-start gap-2 border-t border-[#2e2e2e] pt-4">
+          <CircleAlert size={14} className="mt-0.5 shrink-0 text-[#898989]" />
+          <p className="text-[11px] leading-5 text-[#898989]">{message}</p>
         </div>
       </section>
 
@@ -608,10 +496,7 @@ export default function DeviceConnection() {
                 ["Hardware profile", device.hardwareProfile],
                 ["Protocol version", device.protocolVersion],
                 ["Display driver", device.displayDriver],
-                [
-                  "Resolution",
-                  `${device.displayWidth} × ${device.displayHeight}`,
-                ],
+                ["Resolution", `${device.displayWidth} × ${device.displayHeight}`],
                 ["Physical keys", String(device.keyCount)],
               ].map(([label, value]) => (
                 <div
@@ -628,9 +513,7 @@ export default function DeviceConnection() {
           ) : (
             <div className="flex min-h-[190px] flex-col items-center justify-center text-center">
               <Monitor size={28} className="mb-3 text-[#4d4d4d]" />
-              <div className="text-xs text-[#b4b4b4]">
-                No device information
-              </div>
+              <div className="text-xs text-[#b4b4b4]">No device information</div>
               <p className="mt-1 max-w-[250px] text-[10px] leading-5 text-[#898989]">
                 Connect your ESP32-S3 to retrieve its hardware profile.
               </p>
@@ -647,26 +530,21 @@ export default function DeviceConnection() {
           </div>
 
           <div className="space-y-4">
-            <div className="flex items-center justify-between border-b border-[#2e2e2e] pb-3">
-              <span className="text-[11px] text-[#898989]">Interface</span>
-              <span className="text-[11px] text-[#b4b4b4]">
-                USB Serial + HID
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between border-b border-[#2e2e2e] pb-3">
-              <span className="text-[11px] text-[#898989]">Device port</span>
-              <span className="font-mono text-[11px] text-[#b4b4b4]">
-                {portName}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between border-b border-[#2e2e2e] pb-3">
-              <span className="text-[11px] text-[#898989]">Baud rate</span>
-              <span className="font-mono text-[11px] text-[#b4b4b4]">
-                {BAUD_RATE.toLocaleString()}
-              </span>
-            </div>
+            {[
+              ["Interface", "USB Serial + HID"],
+              ["Device port", portName],
+              ["Baud rate", BAUD_RATE.toLocaleString()],
+            ].map(([label, value]) => (
+              <div
+                key={label}
+                className="flex items-center justify-between border-b border-[#2e2e2e] pb-3"
+              >
+                <span className="text-[11px] text-[#898989]">{label}</span>
+                <span className="font-mono text-[11px] text-[#b4b4b4]">
+                  {value}
+                </span>
+              </div>
+            ))}
 
             <div className="flex items-center justify-between border-b border-[#2e2e2e] pb-3">
               <span className="text-[11px] text-[#898989]">Handshake</span>
@@ -679,32 +557,17 @@ export default function DeviceConnection() {
               </span>
             </div>
           </div>
-
-          <div className="mt-5 rounded-lg border border-[#2e2e2e] bg-[#242424]/50 p-3">
-            <div className="mb-2 text-[10px] tracking-[0.12em] text-[#898989]">
-              SUPPORTED HARDWARE PROFILE
-            </div>
-            <div className="font-mono text-[11px] text-[#3ecf8e]">
-              ESP32S3_ST7789_6KEY
-            </div>
-            <div className="mt-1 text-[10px] text-[#898989]">
-              ESP32-S3 · ST7789 · 320 × 240 · TinyUSB HID · Wi-Fi NTP &amp; Weather
-            </div>
-          </div>
         </section>
       </div>
 
       <section className="mt-5 rounded-xl border border-[#2e2e2e] bg-[#121212] p-5">
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-medium text-[#fafafa]">
-              Serial monitor
-            </h2>
+            <h2 className="text-sm font-medium text-[#fafafa]">Serial monitor</h2>
             <p className="mt-1 text-[10px] text-[#898989]">
               Incoming and outgoing protocol messages.
             </p>
           </div>
-
           <button
             type="button"
             onClick={() => setLogs([])}
@@ -734,11 +597,6 @@ export default function DeviceConnection() {
           )}
         </div>
       </section>
-
-      <div className="mt-5 flex items-center justify-between gap-3 text-[10px] text-[#898989]">
-        <span>Macro Deck Device Manager</span>
-        <span>Protocol v2 · USB Serial + HID</span>
-      </div>
     </div>
   );
 }
