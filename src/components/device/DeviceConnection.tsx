@@ -267,29 +267,28 @@ export default function DeviceConnection() {
   }
 
   async function handleSwitchWeatherLayout() {
-    if (status !== "connected") return;
-    const serialWithRaw = macroDeckSerial as unknown as {
-      sendRaw?: (cmd: string) => Promise<void>;
-      sendCommand?: (cmd: string) => Promise<void>;
-    };
-    const unit = getSavedTemperatureUnit();
-    const cmd = `CFG|weather|24h|DD/MM/YYYY|1|1|1|1|${unit}`;
-    try {
-      addLog(`TX: ${cmd}`);
-      if (typeof serialWithRaw.sendCommand === "function") {
-        await serialWithRaw.sendCommand(cmd);
-      } else if (typeof serialWithRaw.sendRaw === "function") {
-        await serialWithRaw.sendRaw(cmd);
+      if (status !== "connected") return;
+
+      const unit = getSavedTemperatureUnit();
+      const cmd = `CFG|weather|24h|DD/MM/YYYY|1|1|1|1|${unit}`;
+
+      try {
+        addLog("TX: MEDIA_STOP");
+        await macroDeckSerial.stopMedia().catch(() => {});
+
+        addLog(`TX: ${cmd}`);
+        await macroDeckSerial.sendCommand(cmd);
+
+        await macroDeckSerial.setDashboardMode();
+        addLog("Switched ESP32-S3 to Weather layout.");
+      } catch (error) {
+        addLog(
+          `Layout switch error: ${
+            error instanceof Error ? error.message : "Unknown error"
+          }`
+        );
       }
-      await macroDeckSerial.setDashboardMode();
-    } catch (error) {
-      addLog(
-        `Layout switch error: ${
-          error instanceof Error ? error.message : "Unknown error"
-        }`
-      );
     }
-  }
 
   async function handleSaveWifi() {
     if (status !== "connected") return;

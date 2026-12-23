@@ -126,6 +126,12 @@ function getDateString(format: DisplayConfig["dateFormat"], now = new Date()) {
   return `${day}/${month}/${year}`;
 }
 
+function getWeekdayString(now = new Date()) {
+  return new Intl.DateTimeFormat("en-US", { weekday: "short" })
+    .format(now)
+    .toUpperCase();
+}
+
 function getTimeString(
   format: DisplayConfig["clockFormat"],
   showSeconds: boolean,
@@ -172,11 +178,11 @@ function PeriodIndicator({ period }: { period: string }) {
   );
 }
 
-function PeriodLabel({ period }: { period: string }) {
-  if (!period) return null;
+function WeekdayLabel({ weekday }: { weekday: string }) {
+  if (!weekday) return null;
   return (
     <span className="mt-0.5 text-[clamp(7px,1.5vw,9px)] font-medium tracking-[0.2em] text-[#898989]">
-      {period}
+      {weekday}
     </span>
   );
 }
@@ -231,6 +237,7 @@ function ScreenPreview({
   const [time, setTime] = useState("--:--");
   const [period, setPeriod] = useState("");
   const [date, setDate] = useState("--/--/----");
+  const [weekday, setWeekday] = useState("---");
 
   useEffect(() => {
     const update = () => {
@@ -239,6 +246,7 @@ function ScreenPreview({
       setTime(result.time);
       setPeriod(result.period);
       setDate(getDateString(config.dateFormat, now));
+      setWeekday(getWeekdayString(now));
     };
 
     update();
@@ -291,7 +299,7 @@ function ScreenPreview({
                       <div className="text-[clamp(18px,5vw,34px)] font-normal tracking-tight text-[#3ecf8e]">
                         {time}
                       </div>
-                      {is12Hour && <PeriodLabel period={period} />}
+                      <WeekdayLabel weekday={weekday} />
                     </div>
                   )}
 
@@ -371,7 +379,7 @@ function ScreenPreview({
                       <div className="text-[clamp(24px,7vw,44px)] tracking-tight text-[#3ecf8e]">
                         {time}
                       </div>
-                      {is12Hour && <PeriodLabel period={period} />}
+                      <WeekdayLabel weekday={weekday} />
                     </div>
                   )}
 
@@ -414,7 +422,7 @@ function ScreenPreview({
                       <div className="text-[clamp(17px,4.5vw,28px)] text-[#3ecf8e]">
                         {time}
                       </div>
-                      {is12Hour && <PeriodLabel period={period} />}
+                      <WeekdayLabel weekday={weekday} />
                     </div>
                   )}
 
@@ -649,9 +657,6 @@ export default function DisplayStudio() {
       const showClockVal =
         cfg.layout === "weather" ? cfg.showWeatherClock : cfg.showClock;
 
-      // Khớp ESP32-S3 CFG| fields[0..11]:
-      // 0:layout 1:clockFormat 2:dateFormat 3:showClock 4:showSeconds 5:showWifi 6:showBattery
-      // 7:temperatureUnit 8:showKeyCount 9:showDate 10:showStatus 11:showFooter
       const cfgCmd = `CFG|${cfg.layout}|${cfg.clockFormat}|${cfg.dateFormat}|${
         showClockVal ? 1 : 0
       }|${cfg.showSeconds ? 1 : 0}|${cfg.showWifi ? 1 : 0}|${
