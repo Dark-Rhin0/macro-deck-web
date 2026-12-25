@@ -18,7 +18,7 @@ import {
 
 import Sidebar, { type PageId } from "./Sidebar";
 import Header from "./Header";
-import KeyConfigurator from "../keys/KeyConfigurator";
+import KeyConfigurator from "../keys/KeymapEditor";
 import DisplayStudio from "../display/DisplayStudio";
 import MediaLibrary from "../media/MediaLibrary";
 import DeviceConnection from "../device/DeviceConnection";

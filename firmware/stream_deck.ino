@@ -7,13 +7,23 @@
 #include <SPI.h>
 #include <SD.h>
 #include <Preferences.h>
+#include <ArduinoJson.h>
 #include <LovyanGFX.hpp>
 #include <JPEGDEC.h>
 
 #include "USB.h"
+#include "USBCDC.h"
 #include "USBHIDKeyboard.h"
 #include "USBHIDConsumerControl.h"
 #include "USBHIDSystemControl.h"
+#include "USBHID.h"
+
+#if !defined(ARDUINO_USB_MODE) || (ARDUINO_USB_MODE != 0)
+#error "Select Tools > USB Mode > USB-OTG (TinyUSB) for native CDC + HID."
+#endif
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && (ARDUINO_USB_CDC_ON_BOOT != 0)
+#error "Set Tools > USB CDC On Boot > Disabled; this sketch registers its own USBCDC interface."
+#endif
 
 // =====================================
 // WIFI, NTP & WEATHER CONFIGURATION
@@ -158,10 +168,19 @@ Preferences wifiPrefs;
 bool sdReady = false;
 bool psramReady = false;
 
+// USB native composite: CDC + HID keyboard/consumer/system reports.
+// HID manager reports the actual host-side HID readiness.
+USBCDC USBSerial;
+USBHID HID;
 USBHIDKeyboard Keyboard;
 USBHIDConsumerControl Consumer;
 USBHIDSystemControl SystemCtrl;
+volatile bool usbDeviceStarted = false;
+volatile bool usbCdcConnected = false;
 bool usbReady = false;
+
+// Existing Macro Deck protocol is routed to native USB CDC.
+#define DeckSerial USBSerial
 
 String activeWifiSsid = "";
 String activeWifiPass = "";
@@ -213,7 +232,7 @@ ActionKind encSwAction  = ACT_MUTE;
 // =====================================
 // BUFFERS & SINGLE-BUFFER CYD-STYLE MJPEG PIPELINE
 // (Khong dung task Core 0 + queue -> bo race condition close()/read(),
-//  giam RAM tu 2x48KB+16KB xuong 1x60KB+8KB, khong block loop() cho HID/Serial)
+//  giam RAM tu 2x48KB+16KB xuong 1x60KB+8KB, khong block loop() cho HID/DeckSerial)
 // =====================================
 #define BAND_HEIGHT 8
 #define BAND_BUFFER_SIZE (SCREEN_W * BAND_HEIGHT)
@@ -514,7 +533,7 @@ static bool ensureMjpegResources() {
     }
   }
   if (!mjpegBuf || mjpegBufCap == 0 || !mjpegIoBuf) {
-    Serial.printf("MJPEG_RAM_FAIL|FREE_INT=%u|LARGEST=%u|MBUF=%u|IOBUF=%d\n",
+    DeckSerial.printf("MJPEG_RAM_FAIL|FREE_INT=%u|LARGEST=%u|MBUF=%u|IOBUF=%d\n",
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                   (unsigned)mjpegBufCap,
@@ -572,18 +591,18 @@ static String buildSdPath(const char* folder, const String& fileName) {
 static void printFileReadTest(File& file) {
   uint8_t bytes[4] = { 0, 0, 0, 0 };
   int rd = file.read(bytes, sizeof(bytes));
-  Serial.printf("read=%d first bytes=%02X %02X %02X %02X\n",
+  DeckSerial.printf("read=%d first bytes=%02X %02X %02X %02X\n",
                 rd, bytes[0], bytes[1], bytes[2], bytes[3]);
 }
 
 static String scanDiagFolder(const char* folder) {
   File dir = SD.open(folder);
   if (!dir) {
-    Serial.printf("SD_DIAG: folder %s not found\n", folder);
+    DeckSerial.printf("SD_DIAG: folder %s not found\n", folder);
     return "";
   }
   if (!dir.isDirectory()) {
-    Serial.printf("SD_DIAG: %s is not a folder\n", folder);
+    DeckSerial.printf("SD_DIAG: %s is not a folder\n", folder);
     dir.close();
     return "";
   }
@@ -592,11 +611,11 @@ static String scanDiagFolder(const char* folder) {
     File entry = dir.openNextFile();
     if (!entry) break;
     String name = entry.name();
-    Serial.printf("SD_DIAG entry [%s]: '%s', size=%lu, dir=%d\n",
+    DeckSerial.printf("SD_DIAG entry [%s]: '%s', size=%lu, dir=%d\n",
                   folder, name.c_str(), (unsigned long)entry.size(), entry.isDirectory() ? 1 : 0);
     if (firstMjpeg.length() == 0 && !entry.isDirectory() && isPlayableMjpegName(name)) {
       firstMjpeg = buildSdPath(folder, name);
-      Serial.print("SD_DIAG openNextFile test: ");
+      DeckSerial.print("SD_DIAG openNextFile test: ");
       printFileReadTest(entry);
     }
     entry.close();
@@ -609,13 +628,13 @@ void runSdDiagnostics(bool testDisplayWrite) {
   if (!ENABLE_SD_DIAGNOSTICS && testDisplayWrite) {
     return;
   }
-  Serial.println("SD_DIAG start");
+  DeckSerial.println("SD_DIAG start");
   if (!sdReady || SD.cardType() == CARD_NONE) {
-    Serial.println("SD_DIAG: SD not ready or CARD_NONE");
-    Serial.println("SD_DIAG end");
+    DeckSerial.println("SD_DIAG: SD not ready or CARD_NONE");
+    DeckSerial.println("SD_DIAG end");
     return;
   }
-  Serial.printf("SD_DIAG Card type: %s, size: %llu MB\n",
+  DeckSerial.printf("SD_DIAG Card type: %s, size: %llu MB\n",
                 sdCardTypeName(SD.cardType()),
                 SD.cardSize() / (1024ULL * 1024ULL));
 
@@ -624,25 +643,25 @@ void runSdDiagnostics(bool testDisplayWrite) {
   if (sample.length() == 0) sample = sampleMedia;
 
   if (sample.length() == 0) {
-    Serial.println("SD_DIAG: no .mjpeg file found in /mjpeg or /media");
-    Serial.println("SD_DIAG end");
+    DeckSerial.println("SD_DIAG: no .mjpeg file found in /mjpeg or /media");
+    DeckSerial.println("SD_DIAG end");
     return;
   }
 
   if (testDisplayWrite) {
     mjpegEndSpiIfOpen();
-    Serial.println("SD_DIAG: writing to display before direct-open test");
+    DeckSerial.println("SD_DIAG: writing to display before direct-open test");
     tft.fillScreen(ST77XX_BLACK);
   }
   File directFile = SD.open(sample.c_str(), FILE_READ);
   if (!directFile || directFile.isDirectory()) {
-    Serial.printf("SD_DIAG direct-open: FAIL for %s\n", sample.c_str());
+    DeckSerial.printf("SD_DIAG direct-open: FAIL for %s\n", sample.c_str());
   } else {
-    Serial.printf("SD_DIAG direct-open: OK (%s), size=%lu, ", sample.c_str(), (unsigned long)directFile.size());
+    DeckSerial.printf("SD_DIAG direct-open: OK (%s), size=%lu, ", sample.c_str(), (unsigned long)directFile.size());
     printFileReadTest(directFile);
   }
   if (directFile) directFile.close();
-  Serial.println("SD_DIAG end");
+  DeckSerial.println("SD_DIAG end");
 }
 
 uint32_t weatherVisMask() {
@@ -1266,10 +1285,10 @@ void executeAction(ActionKind act) {
       if (usbReady) { SystemCtrl.press(SYSTEM_CONTROL_POWER_OFF); delay(50); SystemCtrl.release(); }
       break;
     case ACT_PC_BRT_UP:
-      Serial.println("PC_BRT|UP");
+      DeckSerial.println("PC_BRT|UP");
       break;
     case ACT_PC_BRT_DOWN:
-      Serial.println("PC_BRT|DOWN");
+      DeckSerial.println("PC_BRT|DOWN");
       break;
     default:
       break;
@@ -1278,49 +1297,11 @@ void executeAction(ActionKind act) {
 
 void setWebConfigMode(bool enabled) {
   webConfigMode = enabled;
-  if (enabled) { lastWebActivityMs = millis(); Serial.println("CFG_MODE_ON"); }
-  else { Serial.println("CFG_MODE_OFF"); }
+  if (enabled) { lastWebActivityMs = millis(); DeckSerial.println("CFG_MODE_ON"); }
+  else { DeckSerial.println("CFG_MODE_OFF"); }
   if (currentMode == MODE_DASHBOARD && !clockOverlayOnly) {
     dashboardFrameDirty = true;
     drawDashboard();
-  }
-}
-
-void pollPhysicalInputs() {
-  if (webConfigMode) {
-    if (millis() - lastWebActivityMs > WEB_MODE_TIMEOUT_MS) setWebConfigMode(false);
-    return;
-  }
-
-  uint32_t now = millis();
-  for (int i = 0; i < KEY_COUNT; i++) {
-    bool pressed = (digitalRead(KEY_PINS[i]) == LOW);
-    if (pressed != keyLastState[i] && (now - keyLastChangeMs[i] > 35)) {
-      keyLastChangeMs[i] = now;
-      keyLastState[i] = pressed;
-      if (pressed) executeAction(keyBindings[i].action);
-    }
-  }
-
-  uint8_t clk = digitalRead(ENC_CLK_PIN) ? 1 : 0;
-  uint8_t dt  = digitalRead(ENC_DT_PIN) ? 1 : 0;
-  uint8_t state = (clk << 1) | dt;
-  if (state != encLastState) {
-    if (encLastState == 0b00 && state == 0b01 && (now - encLastTickMs > 20)) {
-      encLastTickMs = now;
-      executeAction(encCWAction);
-    } else if (encLastState == 0b00 && state == 0b10 && (now - encLastTickMs > 20)) {
-      encLastTickMs = now;
-      executeAction(encCCWAction);
-    }
-    encLastState = state;
-  }
-
-  bool swPressed = (digitalRead(ENC_SW_PIN) == LOW);
-  if (swPressed != encSwLastState && (now - encSwLastChangeMs > 45)) {
-    encSwLastChangeMs = now;
-    encSwLastState = swPressed;
-    if (swPressed) executeAction(encSwAction);
   }
 }
 
@@ -1632,7 +1613,7 @@ void drawDashboardBaseFrame() {
     if (showStatusFlag) { tft.setCursor(20, 168); tft.print("CONNECTION"); }
     if (showKeyCountFlag) {
       tft.setCursor(20, 196); tft.print("INPUTS");
-      tft.setTextColor(COLOR_LIGHT_GREY, COLOR_BG_DARK); tft.setCursor(SCREEN_W - 68, 196); tft.print("6 KEYS");
+      tft.setTextColor(COLOR_LIGHT_GREY, COLOR_BG_DARK); tft.setCursor(SCREEN_W - 68, 196); tft.print("7 KEYS");
     }
     if (showFooterFlag) { tft.setTextColor(COLOR_DIM_TEXT, COLOR_BG_DARK); tft.setCursor(20, 218); tft.print(displayFooter); }
     return;
@@ -1670,7 +1651,7 @@ void drawDashboardBaseFrame() {
     tft.fillRoundRect(166, 132, 136, 56, 6, COLOR_PANEL_DARK);
     tft.drawRoundRect(166, 132, 136, 56, 6, COLOR_LINE_DARK);
     tft.setTextColor(COLOR_DIM_TEXT, COLOR_PANEL_DARK); tft.setCursor(176, 141); tft.print("MACRO KEYS");
-    tft.setTextColor(COLOR_LIGHT_GREY, COLOR_PANEL_DARK); tft.setCursor(176, 165); tft.print("06 ACTIVE");
+    tft.setTextColor(COLOR_LIGHT_GREY, COLOR_PANEL_DARK); tft.setCursor(176, 165); tft.print("07 ACTIVE");
   }
   tft.drawFastHLine(16, 202, SCREEN_W - 32, COLOR_LINE_DARK);
   if (showFooterFlag) { tft.setTextColor(COLOR_DIM_TEXT, COLOR_BG_DARK); tft.setCursor(20, 218); tft.print(displayFooter); }
@@ -1882,19 +1863,19 @@ static int jpegDrawCallback(JPEGDRAW* pDraw) {
 
 bool decodeAndDrawJpeg(uint8_t* jpgBuf, size_t jpgLen, bool autoOrient = false, bool clearBg = false, bool keepSpiOpen = false) {
   if (!jpgBuf || jpgLen == 0 || mediaFrameBusy) {
-    Serial.printf("ERROR:JPEG_PRECHECK buf=%d len=%u busy=%d\n",
+    DeckSerial.printf("ERROR:JPEG_PRECHECK buf=%d len=%u busy=%d\n",
                   jpgBuf != nullptr ? 1 : 0, (unsigned)jpgLen, mediaFrameBusy ? 1 : 0);
     return false;
   }
   if (mjpegUseDma && (!stripBuf[0] || !stripBuf[1])) {
-    Serial.println("ERROR:JPEG_NO_STRIP_BUF");
+    DeckSerial.println("ERROR:JPEG_NO_STRIP_BUF");
     return false;
   }
   mediaFrameBusy = true;
   jpegFrameShowUs = 0;
 
   if (!jpeg.openRAM(jpgBuf, (int)jpgLen, jpegDrawCallback)) {
-    Serial.printf("ERROR:JPEG_OPEN_RAM len=%u head=%02X %02X\n",
+    DeckSerial.printf("ERROR:JPEG_OPEN_RAM len=%u head=%02X %02X\n",
                   (unsigned)jpgLen, jpgBuf[0], jpgLen > 1 ? jpgBuf[1] : 0);
     mediaFrameBusy = false;
     return false;
@@ -1905,7 +1886,7 @@ bool decodeAndDrawJpeg(uint8_t* jpgBuf, size_t jpgLen, bool autoOrient = false, 
   int imgW = jpeg.getWidth();
   int imgH = jpeg.getHeight();
   if (imgW <= 0 || imgH <= 0) {
-    Serial.printf("ERROR:JPEG_BAD_SIZE w=%d h=%d\n", imgW, imgH);
+    DeckSerial.printf("ERROR:JPEG_BAD_SIZE w=%d h=%d\n", imgW, imgH);
     jpeg.close();
     mediaFrameBusy = false;
     return false;
@@ -2291,12 +2272,12 @@ bool startMjpegFromSd(const char* path, uint16_t fps, bool persistBootState) {
   stopMediaPlayback(false);
 
   if (mjpegUseDma && (!stripBuf[0] || !stripBuf[1])) {
-    Serial.println("ERROR:MJPEG_NO_STRIP_BUF");
+    DeckSerial.println("ERROR:MJPEG_NO_STRIP_BUF");
     return false;
   }
 
   if (!ensureMjpegResources()) {
-    Serial.println("ERROR:MJPEG_NO_RAM");
+    DeckSerial.println("ERROR:MJPEG_NO_RAM");
     return false;
   }
 
@@ -2306,7 +2287,7 @@ bool startMjpegFromSd(const char* path, uint16_t fps, bool persistBootState) {
 
   mediaFile = SD.open(normalized.c_str(), FILE_READ);
   if (!mediaFile || mediaFile.isDirectory()) {
-    Serial.printf("ERROR: Failed to open %s (valid=%d, dir=%d)\n",
+    DeckSerial.printf("ERROR: Failed to open %s (valid=%d, dir=%d)\n",
                   normalized.c_str(), (bool)mediaFile, mediaFile ? (mediaFile.isDirectory() ? 1 : 0) : 0);
     if (mediaFile) mediaFile.close();
     return false;
@@ -2314,7 +2295,7 @@ bool startMjpegFromSd(const char* path, uint16_t fps, bool persistBootState) {
 
   size_t fSize = mediaFile.size();
   if (fSize == 0) {
-    Serial.printf("ERROR: Empty MJPEG file %s\n", normalized.c_str());
+    DeckSerial.printf("ERROR: Empty MJPEG file %s\n", normalized.c_str());
     mediaFile.close();
     return false;
   }
@@ -2346,7 +2327,7 @@ bool startMjpegFromSd(const char* path, uint16_t fps, bool persistBootState) {
   clockOverlayOnly = false;
   resetDrawCache();
 
-  Serial.printf("MJPEG_START|%s|SIZE=%lu|BUF=%uKB(%s)|DMA=%d|FPS_CAP=%u|MODE=%s\n",
+  DeckSerial.printf("MJPEG_START|%s|SIZE=%lu|BUF=%uKB(%s)|DMA=%d|FPS_CAP=%u|MODE=%s\n",
                 normalized.c_str(), (unsigned long)fSize,
                 (unsigned)(mjpegBufCap / 1024),
                 mjpegBufInPsram ? "PSRAM" : "SRAM",
@@ -2377,7 +2358,7 @@ void pollMediaPlayback() {
     bool gotFrame = readNextMjpegFrame(jpgLen);
     if (!gotFrame) {
       if (!mjpegHadValidFrame) {
-        Serial.printf("ERROR: No complete JPEG frame read from %s (position=%lu, size=%lu)\n",
+        DeckSerial.printf("ERROR: No complete JPEG frame read from %s (position=%lu, size=%lu)\n",
                       activeMediaPath.c_str(),
                       (unsigned long)mediaFile.position(),
                       (unsigned long)mediaFile.size());
@@ -2385,13 +2366,13 @@ void pollMediaPlayback() {
         return;
       }
       if (!mjpegRewindFile()) {
-        Serial.printf("ERROR: Rewind failed for %s\n", activeMediaPath.c_str());
+        DeckSerial.printf("ERROR: Rewind failed for %s\n", activeMediaPath.c_str());
         stopMediaPlayback(false);
         return;
       }
       gotFrame = readNextMjpegFrame(jpgLen);
       if (!gotFrame) {
-        Serial.printf("ERROR: MJPEG read failed after rewind for %s\n", activeMediaPath.c_str());
+        DeckSerial.printf("ERROR: MJPEG read failed after rewind for %s\n", activeMediaPath.c_str());
         stopMediaPlayback(false);
         return;
       }
@@ -2403,7 +2384,7 @@ void pollMediaPlayback() {
       mjpegDropCount++;
       mjpegOverflowStreak++;
       if (mjpegOverflowStreak >= 30 && !mjpegHadValidFrame) {
-        Serial.printf("ERROR: MJPEG frames exceed buffer (%u B) for %s\n",
+        DeckSerial.printf("ERROR: MJPEG frames exceed buffer (%u B) for %s\n",
                       (unsigned)mjpegBufCap, activeMediaPath.c_str());
         stopMediaPlayback(false);
       }
@@ -2445,7 +2426,7 @@ void pollMediaPlayback() {
       int decPct   = (totalUs > 0.0f) ? (int)(100.0f * mjpegDecUs / totalUs + 0.5f) : 0;
       int showPct  = (totalUs > 0.0f) ? (int)(100.0f * mjpegShowUs / totalUs + 0.5f) : 0;
 
-      Serial.printf(
+      DeckSerial.printf(
         "MJPEG_STATS|FPS=%.1f|FRAMES=%u|DROP=%u|READ=%.1fms(%d%%)|DEC=%.1fms(%d%%)|SHOW=%.1fms(%d%%)|AVG=%.1fKB|%dx%d|SCALE=%d|ROT=%u|DMA=%d|BUF=%uKB(%s)|MODE=%s\n",
         fps, (unsigned)mjpegWinFrames, (unsigned)mjpegDropCount,
         readMs, readPct, decMs, decPct, showMs, showPct,
@@ -2519,7 +2500,7 @@ void restoreBootStateFromSd() {
     else ok = playRaw565FromSd(rawPath.c_str(), false);
 
     if (ok) {
-      Serial.printf("BOOT_MEDIA_OK:%s|%s\n", rawType.c_str(), rawPath.c_str());
+      DeckSerial.printf("BOOT_MEDIA_OK:%s|%s\n", rawType.c_str(), rawPath.c_str());
       return;
     }
   }
@@ -2582,10 +2563,10 @@ bool receiveExactBytes(uint8_t* destination, size_t length, uint32_t timeoutMs =
   size_t received = 0;
   uint32_t lastReceiveTime = millis();
   while (received < length) {
-    int avail = Serial.available();
+    int avail = DeckSerial.available();
     if (avail > 0) {
       size_t wanted = min((size_t)avail, length - received);
-      size_t count = Serial.read(destination + received, wanted);
+      size_t count = DeckSerial.read(destination + received, wanted);
       if (count > 0) {
         received += count;
         lastReceiveTime = millis();
@@ -2607,10 +2588,10 @@ bool discardExactBytes(size_t length, uint32_t timeoutMs = 5000) {
   size_t discarded = 0;
   uint32_t lastReceiveTime = millis();
   while (discarded < length) {
-    int avail = Serial.available();
+    int avail = DeckSerial.available();
     if (avail > 0) {
       size_t wanted = min((size_t)avail, min(sizeof(scratch), length - discarded));
-      size_t count = Serial.read(scratch, wanted);
+      size_t count = DeckSerial.read(scratch, wanted);
       if (count > 0) {
         discarded += count;
         lastReceiveTime = millis();
@@ -2626,7 +2607,7 @@ bool discardExactBytes(size_t length, uint32_t timeoutMs = 5000) {
 void receiveFrame(size_t length) {
   lastWebActivityMs = millis();
   if (length != FRAME_SIZE || (!fullFrameBuf && !bandBuffer)) {
-    Serial.println("ERROR:INVALID_FRAME_SIZE");
+    DeckSerial.println("ERROR:INVALID_FRAME_SIZE");
     return;
   }
 
@@ -2643,7 +2624,7 @@ void receiveFrame(size_t length) {
   if (fullFrameBuf) {
     if (!receiveExactBytes((uint8_t*)fullFrameBuf, FRAME_SIZE, 15000)) {
       mediaFrameBusy = false;
-      Serial.println("ERROR:INCOMPLETE_FRAME");
+      DeckSerial.println("ERROR:INCOMPLETE_FRAME");
       return;
     }
     tft.startWrite();
@@ -2656,27 +2637,27 @@ void receiveFrame(size_t length) {
       int rows = min(BAND_HEIGHT, SCREEN_H - y);
       if (!receiveExactBytes((uint8_t*)bandBuffer, (size_t)SCREEN_W * rows * 2, 15000)) {
         mediaFrameBusy = false;
-        Serial.println("ERROR:INCOMPLETE_FRAME");
+        DeckSerial.println("ERROR:INCOMPLETE_FRAME");
         return;
       }
       fastBlitBand(0, y, SCREEN_W, rows, bandBuffer);
     }
   }
   mediaFrameBusy = false;
-  Serial.println("FRAME_OK");
+  DeckSerial.println("FRAME_OK");
 }
 
 void receiveJpegFrame(size_t length) {
   lastWebActivityMs = millis();
   if (!ensureMjpegResources()) {
     discardExactBytes(length, 5000);
-    Serial.println("ERROR:JPG_NO_MEMORY");
+    DeckSerial.println("ERROR:JPG_NO_MEMORY");
     return;
   }
 
   if (length == 0 || length > mjpegBufCap) {
     discardExactBytes(length, 5000);
-    Serial.println("ERROR:JPG_SIZE");
+    DeckSerial.println("ERROR:JPG_SIZE");
     return;
   }
 
@@ -2692,23 +2673,46 @@ void receiveJpegFrame(size_t length) {
   setDisplayRotationSafe(1, false);
 
   if (!receiveExactBytes(mjpegBuf, length, 8000)) {
-    Serial.println("ERROR:JPG_RX_TIMEOUT");
+    DeckSerial.println("ERROR:JPG_RX_TIMEOUT");
     return;
   }
 
   if (!decodeAndDrawJpeg(mjpegBuf, length, false, false, false /* keepSpiOpen */)) {
-    Serial.println("ERROR:JPG_DECODE");
+    DeckSerial.println("ERROR:JPG_DECODE");
     return;
   }
-  Serial.println("JPG_OK");
+  DeckSerial.println("JPG_OK");
 }
 
+#include "keymap.h"
+
 void processCommand(char* command) {
-  if (strcmp(command, "HELLO") == 0) {
-    Serial.println("DEVICE|ESP32S3|ESP32S3_ST7789_6KEY|3.2.0|ST7789|320|240|6");
+  // Explicit end-to-end test: this sends a real HID keystroke and Consumer Control report.
+  if (strcmp(command, "USB_STATUS") == 0) {
+    DeckSerial.printf("USB_STATUS|OTG_STARTED=%d|CDC_CONNECTED=%d|HID_READY=%d\n",
+                      usbDeviceStarted ? 1 : 0, usbCdcConnected ? 1 : 0, HID.ready() ? 1 : 0);
     return;
   }
-  if (strcmp(command, "PING") == 0) { lastWebActivityMs = millis(); Serial.println("PONG"); return; }
+  if (strcmp(command, "USB_TEST") == 0) {
+    if (!HID.ready()) {
+      DeckSerial.println("ERROR:USB_HID_NOT_READY");
+      return;
+    }
+    size_t keySent = Keyboard.write((uint8_t)'a');
+    delay(60);
+    Consumer.press(CONSUMER_CONTROL_VOLUME_INCREMENT);
+    delay(60);
+    Consumer.release();
+    DeckSerial.printf("USB_TEST_OK|KEY_BYTES=%u|HID_READY=%d\n",
+                      (unsigned)keySent, HID.ready() ? 1 : 0);
+    return;
+  }
+  if (kmCommand(command)) return;
+  if (strcmp(command, "HELLO") == 0) {
+    DeckSerial.println("DEVICE|ESP32S3|ESP32S3_ST7789_7KEY|3.3.0|ST7789|320|240|7");
+    return;
+  }
+  if (strcmp(command, "PING") == 0) { lastWebActivityMs = millis(); DeckSerial.println("PONG"); return; }
   if (strcmp(command, "SD_DIAG") == 0) {
     lastWebActivityMs = millis();
     stopMediaPlayback(false);
@@ -2729,21 +2733,21 @@ void processCommand(char* command) {
     if (mjpegForceFreeRun && activeMediaType == MEDIA_VIDEO_MJPEG) {
       mediaFrameIntervalUs = 0;
     }
-    Serial.printf("MJPEG_CFG_OK|DMA=%d|FORCE_FREE=%d\n", mjpegUseDma ? 1 : 0, mjpegForceFreeRun ? 1 : 0);
+    DeckSerial.printf("MJPEG_CFG_OK|DMA=%d|FORCE_FREE=%d\n", mjpegUseDma ? 1 : 0, mjpegForceFreeRun ? 1 : 0);
     return;
   }
   if (strncmp(command, "CFG_MODE|", 9) == 0) { setWebConfigMode(atoi(command + 9) != 0); return; }
-  if (strcmp(command, "CLEAR_WIFI") == 0) { clearWifiPrefs(); Serial.println("CLEAR_WIFI_OK"); return; }
+  if (strcmp(command, "CLEAR_WIFI") == 0) { clearWifiPrefs(); DeckSerial.println("CLEAR_WIFI_OK"); return; }
   if (strncmp(command, "WIFI|", 5) == 0) {
     char* sep = strchr(command + 5, '|');
-    if (!sep) { Serial.println("ERROR:INVALID_WIFI"); return; }
+    if (!sep) { DeckSerial.println("ERROR:INVALID_WIFI"); return; }
     *sep = '\0';
     String ssid(command + 5), pass(sep + 1);
     ssid.trim(); pass.trim();
-    if (ssid.length() == 0) { Serial.println("ERROR:INVALID_WIFI"); return; }
+    if (ssid.length() == 0) { DeckSerial.println("ERROR:INVALID_WIFI"); return; }
     saveWifiPrefs(ssid, pass);
     reconnectWifiFromPrefs();
-    Serial.println("WIFI_OK");
+    DeckSerial.println("WIFI_OK");
     return;
   }
   if (strncmp(command, "SET_WEATHER|", 12) == 0) {
@@ -2753,7 +2757,7 @@ void processCommand(char* command) {
       weatherLat = atof(command + 12); weatherLon = atof(sep + 1);
       prefs.begin("macrodeck", false); prefs.putFloat("wLat", weatherLat); prefs.putFloat("wLon", weatherLon); prefs.end();
       lastWeatherFetchMs = 0; lastWeatherAttemptMs = 0; hasWeather = false;
-      Serial.println("WEATHER_CFG_OK");
+      DeckSerial.println("WEATHER_CFG_OK");
     }
     return;
   }
@@ -2762,7 +2766,7 @@ void processCommand(char* command) {
     weatherUnit = (u == "F") ? "F" : "C";
     dashboardFrameDirty = true; resetDrawCache(); saveDisplayPrefsDebounced(true);
     if (currentMode == MODE_DASHBOARD && !clockOverlayOnly) drawDashboard();
-    Serial.printf("TEMP_UNIT_OK:%s\n", weatherUnit.c_str());
+    DeckSerial.printf("TEMP_UNIT_OK:%s\n", weatherUnit.c_str());
     return;
   }
   if (strncmp(command, "TITLE|", 6) == 0) {
@@ -2775,7 +2779,7 @@ void processCommand(char* command) {
     if (displayFooter.length() == 0) displayFooter = "CONTROL CENTER";
     dashboardFrameDirty = true; resetDrawCache(); saveDisplayPrefsDebounced(true);
     if (currentMode == MODE_DASHBOARD && !clockOverlayOnly) drawDashboard();
-    Serial.println("TITLE_OK");
+    DeckSerial.println("TITLE_OK");
     return;
   }
   if (strncmp(command, "WCFG|", 5) == 0) {
@@ -2787,14 +2791,14 @@ void processCommand(char* command) {
     showWeatherClockFlag = (vals[3] != 0); showWeatherDateFlag = (vals[4] != 0); showWeatherFooterFlag = (vals[5] != 0);
     dashboardFrameDirty = true; resetDrawCache(); saveDisplayPrefsDebounced(true);
     if (currentMode == MODE_DASHBOARD && !clockOverlayOnly) drawDashboard();
-    Serial.printf("WCFG_OK:%d|%d|%d|%d|%d|%d\n", vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
+    DeckSerial.printf("WCFG_OK:%d|%d|%d|%d|%d|%d\n", vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
     return;
   }
   if (strncmp(command, "SET_KEY|", 8) == 0) {
     char* p1 = command + 8; char* p2 = strchr(p1, '|');
     if (!p2) return; *p2 = '\0';
     int idx = atoi(p1);
-    if (idx >= 0 && idx < KEY_COUNT) { keyBindings[idx].action = parseActionKind(p2 + 1); saveKeyBindingsPrefs(); Serial.println("SET_KEY_OK"); }
+    if (idx >= 0 && idx < KEY_COUNT) { keyBindings[idx].action = parseActionKind(p2 + 1); saveKeyBindingsPrefs(); DeckSerial.println("SET_KEY_OK"); }
     return;
   }
   if (strncmp(command, "SET_ENC|", 8) == 0) {
@@ -2802,17 +2806,17 @@ void processCommand(char* command) {
     if (p2 && p3) {
       *p2 = '\0'; *p3 = '\0';
       encCWAction = parseActionKind(p1); encCCWAction = parseActionKind(p2 + 1); encSwAction = parseActionKind(p3 + 1);
-      saveKeyBindingsPrefs(); Serial.println("SET_ENC_OK");
+      saveKeyBindingsPrefs(); DeckSerial.println("SET_ENC_OK");
     }
     return;
   }
   if (strncmp(command, "SD_PUT_BEGIN|", 13) == 0) {
     lastWebActivityMs = millis();
-    if (!sdReady) { Serial.println("ERROR:SD_NOT_READY"); Serial.flush(); return; }
+    if (!sdReady) { DeckSerial.println("ERROR:SD_NOT_READY"); DeckSerial.flush(); return; }
     stopMediaPlayback(false);
     char* p = command + 13;
     char* sep = strchr(p, '|');
-    if (!sep) { Serial.println("ERROR:SD_PUT_ARGS"); Serial.flush(); return; }
+    if (!sep) { DeckSerial.println("ERROR:SD_PUT_ARGS"); DeckSerial.flush(); return; }
     *sep = '\0';
     String sdPath(p);
     sdUploadExpected = strtoul(sep + 1, nullptr, 10);
@@ -2824,17 +2828,17 @@ void processCommand(char* command) {
     if (SD.exists(sdPath.c_str())) SD.remove(sdPath.c_str());
     sdUploadFile = SD.open(sdPath.c_str(), FILE_WRITE);
 
-    if (!sdUploadFile) { Serial.println("ERROR:SD_OPEN"); Serial.flush(); return; }
-    Serial.println("SD_PUT_READY");
-    Serial.flush();
+    if (!sdUploadFile) { DeckSerial.println("ERROR:SD_OPEN"); DeckSerial.flush(); return; }
+    DeckSerial.println("SD_PUT_READY");
+    DeckSerial.flush();
     return;
   }
   if (strncmp(command, "SD_PUT_CHUNK|", 13) == 0) {
     lastWebActivityMs = millis();
     size_t len = strtoul(command + 13, nullptr, 10);
     if (!sdUploadFile || len == 0 || len > SD_RX_CHUNK_MAX || !sdChunkBuf) {
-      Serial.println("ERROR:SD_CHUNK_STATE");
-      Serial.flush();
+      DeckSerial.println("ERROR:SD_CHUNK_STATE");
+      DeckSerial.flush();
       return;
     }
     size_t got = 0;
@@ -2843,8 +2847,8 @@ void processCommand(char* command) {
       sdUploadExpected = 0;
       sdUploadReceived = 0;
       sdUploadSinceFlush = 0;
-      Serial.printf("ERROR:SD_CHUNK_TIMEOUT:%u/%u\n", (unsigned)got, (unsigned)len);
-      Serial.flush();
+      DeckSerial.printf("ERROR:SD_CHUNK_TIMEOUT:%u/%u\n", (unsigned)got, (unsigned)len);
+      DeckSerial.flush();
       return;
     }
     size_t w = sdUploadFile.write(sdChunkBuf, len);
@@ -2858,13 +2862,13 @@ void processCommand(char* command) {
       sdUploadExpected = 0;
       sdUploadReceived = 0;
       sdUploadSinceFlush = 0;
-      Serial.println("ERROR:SD_WRITE");
-      Serial.flush();
+      DeckSerial.println("ERROR:SD_WRITE");
+      DeckSerial.flush();
       return;
     }
     sdUploadReceived += w;
-    Serial.println("SD_CHUNK_OK");
-    Serial.flush();
+    DeckSerial.println("SD_CHUNK_OK");
+    DeckSerial.flush();
     return;
   }
   if (strcmp(command, "SD_PUT_END") == 0) {
@@ -2873,8 +2877,8 @@ void processCommand(char* command) {
       sdUploadFile.flush();
       sdUploadFile.close();
     }
-    Serial.printf("SD_PUT_OK:%u/%u\n", (unsigned)sdUploadReceived, (unsigned)sdUploadExpected);
-    Serial.flush();
+    DeckSerial.printf("SD_PUT_OK:%u/%u\n", (unsigned)sdUploadReceived, (unsigned)sdUploadExpected);
+    DeckSerial.flush();
     sdUploadExpected = 0;
     sdUploadReceived = 0;
     sdUploadSinceFlush = 0;
@@ -2884,7 +2888,7 @@ void processCommand(char* command) {
     lastWebActivityMs = millis();
     lastHostTimeMs = 0;
     stopMediaPlayback(true);
-    Serial.println("DASH_OK");
+    DeckSerial.println("DASH_OK");
     return;
   }
   if (strcmp(command, "MEDIA") == 0) {
@@ -2896,20 +2900,20 @@ void processCommand(char* command) {
     clockOverlayOnly = false;
     tft.fillScreen(ST77XX_BLACK);
     resetDrawCache();
-    Serial.println("MEDIA_OK");
+    DeckSerial.println("MEDIA_OK");
     return;
   }
   if (strcmp(command, "MEDIA_STOP") == 0) {
     lastWebActivityMs = millis();
     lastHostTimeMs = 0;
     stopMediaPlayback(true);
-    Serial.println("MEDIA_STOP_OK");
+    DeckSerial.println("MEDIA_STOP_OK");
     return;
   }
   if (strncmp(command, "MEDIA_RAW|", 10) == 0) {
     lastWebActivityMs = millis();
     bool ok = playRaw565FromSd(command + 10, true);
-    Serial.println(ok ? "MEDIA_RAW_OK" : "ERROR:MEDIA_RAW");
+    DeckSerial.println(ok ? "MEDIA_RAW_OK" : "ERROR:MEDIA_RAW");
     return;
   }
   if (strncmp(command, "MEDIA_ANIM|", 11) == 0) {
@@ -2919,13 +2923,13 @@ void processCommand(char* command) {
     uint16_t fps = 0;
     if (sep) { *sep = '\0'; fps = (uint16_t)atoi(sep + 1); }
     bool ok = startAnim565FromSd(p, fps, true);
-    Serial.println(ok ? "MEDIA_ANIM_OK" : "ERROR:MEDIA_ANIM");
+    DeckSerial.println(ok ? "MEDIA_ANIM_OK" : "ERROR:MEDIA_ANIM");
     return;
   }
   if (strncmp(command, "MEDIA_IMG|", 10) == 0) {
     lastWebActivityMs = millis();
     bool ok = playJpegFromSd(command + 10);
-    Serial.println(ok ? "MEDIA_IMG_OK" : "ERROR:MEDIA_IMG");
+    DeckSerial.println(ok ? "MEDIA_IMG_OK" : "ERROR:MEDIA_IMG");
     return;
   }
   if (strncmp(command, "MEDIA_PLAY|", 11) == 0) {
@@ -2935,17 +2939,17 @@ void processCommand(char* command) {
     uint16_t fps = 0; // Mac dinh 0 = free-run y het CYD khi khong truyen |fps
     if (sep) { *sep = '\0'; fps = (uint16_t)atoi(sep + 1); }
     bool ok = startMjpegFromSd(p, fps, true);
-    Serial.println(ok ? "MEDIA_PLAY_OK" : "ERROR:MEDIA_PLAY");
+    DeckSerial.println(ok ? "MEDIA_PLAY_OK" : "ERROR:MEDIA_PLAY");
     return;
   }
   if (strncmp(command, "MEDIA_DL|", 9) == 0) {
     lastWebActivityMs = millis();
     char* url = command + 9;
     char* sep = strchr(url, '|');
-    if (!sep) { Serial.println("ERROR:MEDIA_DL_ARGS"); return; }
+    if (!sep) { DeckSerial.println("ERROR:MEDIA_DL_ARGS"); return; }
     *sep = '\0';
     bool ok = downloadMediaToSd(url, sep + 1);
-    Serial.println(ok ? "MEDIA_DL_OK" : "ERROR:MEDIA_DL");
+    DeckSerial.println(ok ? "MEDIA_DL_OK" : "ERROR:MEDIA_DL");
     return;
   }
   if (strcmp(command, "CLOCK_OVERLAY") == 0) {
@@ -2953,7 +2957,7 @@ void processCommand(char* command) {
     currentMode = MODE_DASHBOARD;
     clockOverlayOnly = true;
     patchClockOverlay();
-    Serial.println("CLOCK_OVERLAY_OK");
+    DeckSerial.println("CLOCK_OVERLAY_OK");
     return;
   }
   if (strncmp(command, "CFG|", 4) == 0) {
@@ -2977,7 +2981,7 @@ void processCommand(char* command) {
     dashboardFrameDirty = true; resetDrawCache(); saveDisplayPrefsDebounced(true);
     saveBootStateToSd(currentLayout == "weather" ? "weather" : "time", "none", "", 0);
     drawDashboard();
-    Serial.printf("CFG_OK:%s|%s\n", currentLayout.c_str(), weatherUnit.c_str());
+    DeckSerial.printf("CFG_OK:%s|%s\n", currentLayout.c_str(), weatherUnit.c_str());
     return;
   }
   if (strncmp(command, "TIME|", 5) == 0) {
@@ -2995,7 +2999,7 @@ void processCommand(char* command) {
       parseAndStoreClock(String(fields[0]));
       if (cfgChanged) saveDisplayPrefsDebounced(false);
       updateClock(String(fields[0]), String(fields[1]), String(fields[2]));
-      Serial.println("TIME_OK");
+      DeckSerial.println("TIME_OK");
     }
     return;
   }
@@ -3004,20 +3008,81 @@ void processCommand(char* command) {
 }
 
 void receiveSerialCommands() {
-  while (Serial.available() > 0) {
-    char c = Serial.read();
+  while (DeckSerial.available() > 0) {
+    char c = DeckSerial.read();
     if (c == '\n') { rxBuffer[rxIndex] = '\0'; if (rxIndex > 0) processCommand(rxBuffer); rxIndex = 0; }
     else if (c != '\r') { if (rxIndex < sizeof(rxBuffer) - 1) rxBuffer[rxIndex++] = c; else rxIndex = 0; }
   }
 }
 
+static void usbEventCallback(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data) {
+  if (event_base == ARDUINO_USB_EVENTS) {
+    switch (event_id) {
+      case ARDUINO_USB_STARTED_EVENT:
+        usbDeviceStarted = true;
+        Serial.println("USB_OTG_STARTED");
+        break;
+      case ARDUINO_USB_STOPPED_EVENT:
+        usbDeviceStarted = false;
+        usbReady = false;
+        usbCdcConnected = false;
+        webConfigMode = false;
+        Serial.println("USB_OTG_STOPPED");
+        break;
+      case ARDUINO_USB_SUSPEND_EVENT: Serial.println("USB_OTG_SUSPENDED"); break;
+      case ARDUINO_USB_RESUME_EVENT: Serial.println("USB_OTG_RESUMED"); break;
+      default: break;
+    }
+  } else if (event_base == ARDUINO_USB_CDC_EVENTS) {
+    switch (event_id) {
+      case ARDUINO_USB_CDC_CONNECTED_EVENT:
+        usbCdcConnected = true;
+        Serial.println("USB_CDC_CONNECTED");
+        break;
+      case ARDUINO_USB_CDC_DISCONNECTED_EVENT:
+        usbCdcConnected = false;
+        if (webConfigMode) {
+          webConfigMode = false;
+          if (currentMode == MODE_DASHBOARD && !clockOverlayOnly) {
+            dashboardFrameDirty = true;
+            drawDashboard();
+          }
+        }
+        Serial.println("USB_CDC_DISCONNECTED");
+        break;
+      case ARDUINO_USB_CDC_LINE_STATE_EVENT: {
+        arduino_usb_cdc_event_data_t *data = (arduino_usb_cdc_event_data_t *)event_data;
+        Serial.printf("USB_CDC_LINE_STATE|DTR=%u|RTS=%u\n", data->line_state.dtr, data->line_state.rts);
+        break;
+      }
+      default: break;
+    }
+  }
+}
+
 void setup() {
+  // Keep UART0 available for diagnostics. Native USB carries CDC + HID.
+  Serial.begin(115200);
+  Serial.setDebugOutput(true);
+  delay(250);
+  Serial.println("MACRO_DECK_BOOT");
+
   lockRgbLedOff();
 
-  Serial.setRxBufferSize(8192);
-  Serial.begin(SERIAL_BAUD);
-  Serial.setTimeout(20);
-  delay(1200);
+  // Register CDC and HID interfaces before starting the native USB device.
+  USB.onEvent(usbEventCallback);
+  USBSerial.onEvent(usbEventCallback);
+  USBSerial.setRxBufferSize(8192);
+  USBSerial.setTimeout(20);
+  USBSerial.begin(SERIAL_BAUD);
+
+  HID.begin();
+  Keyboard.begin();
+  Consumer.begin();
+  SystemCtrl.begin();
+  USB.begin();
+  delay(100);
+  Serial.printf("USB_INIT_DONE|OTG=%d|CDC_BOOT=%d\n", ARDUINO_USB_MODE, ARDUINO_USB_CDC_ON_BOOT);
 
   psramReady = psramFound();
   if (psramReady) {
@@ -3029,10 +3094,6 @@ void setup() {
     stripBuf[0] = (uint16_t*)allocAligned(STRIP_BUF_PIXELS * sizeof(uint16_t), false);
     stripBuf[1] = (uint16_t*)allocAligned(STRIP_BUF_PIXELS * sizeof(uint16_t), false);
   }
-
-  for (int i = 0; i < KEY_COUNT; i++) { pinMode(KEY_PINS[i], INPUT_PULLUP); keyLastState[i] = false; }
-  pinMode(ENC_CLK_PIN, INPUT_PULLUP); pinMode(ENC_DT_PIN, INPUT_PULLUP); pinMode(ENC_SW_PIN, INPUT_PULLUP);
-  encLastState = ((digitalRead(ENC_CLK_PIN) ? 1 : 0) << 1) | (digitalRead(ENC_DT_PIN) ? 1 : 0);
 
   ledcAttach(TFT_LED, 20000, 8);
   applyBacklightPwm();
@@ -3046,7 +3107,7 @@ void setup() {
     tft.waitDMA();
     tft.endWrite();
     uint32_t dt = micros() - t0;
-    Serial.printf("RAW_SPI_FULL_FRAME=%lu us (%.2f ms, max %.1f FPS)\n",
+    DeckSerial.printf("RAW_SPI_FULL_FRAME=%lu us (%.2f ms, max %.1f FPS)\n",
                   (unsigned long)dt, dt / 1000.0f, 1000000.0f / (dt > 0 ? dt : 1));
   }
   tft.setRotation(1);
@@ -3068,13 +3129,13 @@ void setup() {
   applyBacklightPwm();
   initNtpTime();
 
-  Keyboard.begin(); Consumer.begin(); SystemCtrl.begin(); USB.begin(); usbReady = true;
 
   lockRgbLedOff();
 
   dashboardFrameDirty = true;
+  kmBegin();
   restoreBootStateFromSd();
-  Serial.printf(
+  DeckSerial.printf(
     "MACRO_DECK_READY|SD=%d|PSRAM=%d|FULLBUF=%d|STRIP=%d|FREE_RAM=%u|TFT_MHZ=%u|SD_MHZ=%u|MJPEG_DMA=%d|MJPEG_MODE=CYD_SINGLE\n",
     sdReady ? 1 : 0,
     psramReady ? 1 : 0,
@@ -3088,18 +3149,26 @@ void setup() {
 }
 
 void loop() {
+  bool hidNowReady = HID.ready();
+  if (hidNowReady != usbReady) {
+    usbReady = hidNowReady;
+    Serial.printf("USB_HID_%s\n", usbReady ? "READY" : "NOT_READY");
+  }
+
   receiveSerialCommands();
+
+
   if (sdUploadFile) {
-    pollPhysicalInputs();
+    kmPoll();
     return;
   }
   if (currentMode == MODE_MEDIA && activeMediaType == MEDIA_VIDEO_MJPEG) {
     pollMediaPlayback();
-    pollPhysicalInputs();
+    kmPoll();
     return;
   }
   pollMediaPlayback();
-  pollPhysicalInputs();
+  kmPoll();
   pollWifiStatusUi();
   pollNtpTime();
   tickStandaloneClock();
