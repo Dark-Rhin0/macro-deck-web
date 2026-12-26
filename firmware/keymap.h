@@ -124,7 +124,7 @@ void kmRun(JsonVariantConst act) {
 }
 
 // ---------- Quét nút ----------
-struct KmButton { bool raw = false, down = false, held = false, locked = false; uint32_t since = 0, lastFire = 0; };
+struct KmButton { bool raw = false, down = false, held = false, locked = false; uint32_t since = 0, lastFire = 0, released = 0; uint8_t clicks = 0; };
 static KmButton kmBtn[KM_KEYS + 1];   // phần tử cuối là nút nhấn của encoder
 
 static void kmFire(int i, JsonVariantConst act, JsonObjectConst cfg) {
@@ -138,6 +138,15 @@ static void kmFire(int i, JsonVariantConst act, JsonObjectConst cfg) {
   kmRun(act);
 }
 
+static bool kmHas(JsonObjectConst cfg, const char* key) { return strcmp(cfg[key]["t"] | "none", "none") != 0; }
+
+static void kmFireClicks(int i, JsonObjectConst cfg) {   // 1, 2 hoặc 3 lần bấm
+  uint8_t n = kmBtn[i].clicks;
+  kmBtn[i].clicks = 0;
+  const char* key = n >= 3 ? "triple" : n == 2 ? "double" : "tap";
+  kmFire(i, cfg[key], cfg);
+}
+
 static void kmButton(int i, bool pressed, JsonObjectConst cfg) {
   KmButton& b = kmBtn[i];
   uint32_t now = millis();
@@ -145,21 +154,33 @@ static void kmButton(int i, bool pressed, JsonObjectConst cfg) {
   if (!b.down && now - b.since < 25) return;          // chống dội khi nhấn
   if (b.down && !pressed && now - b.since < 25) return; // và khi nhả
 
-  bool hasHold = strcmp(cfg["hold"]["t"] | "none", "none") != 0;
+  bool hasHold = kmHas(cfg, "hold");
+  uint8_t maxClicks = kmHas(cfg, "triple") ? 3 : kmHas(cfg, "double") ? 2 : 1;
+  if (webConfigMode) b.clicks = 0;                     // bỏ chuỗi bấm đang chờ
+
   if (pressed && !b.down) {
     b.down = true; b.held = false; b.since = now;
     b.locked = webConfigMode;                          // đang mở web: chỉ báo, không chạy lệnh
-    if (b.locked) { if (DeckSerial) DeckSerial.printf("KMKEY|%d\n", i); }
-    else if (!hasHold) kmFire(i, cfg["tap"], cfg);
+    if (b.locked) { DeckSerial.printf("KMKEY|%d\n", i); }
+    else if (!hasHold && maxClicks == 1) kmFire(i, cfg["tap"], cfg);   // chạy ngay, không trễ
   } else if (pressed && b.down) {
     if (hasHold && !b.held && !b.locked && !webConfigMode && now - b.since >= (cfg["holdMs"] | 2000U)) {
       b.held = true;
+      b.clicks = 0;
       kmFire(i, cfg["hold"], cfg);
     }
   } else if (!pressed && b.down) {
     b.down = false;
-    if (b.locked || webConfigMode) { if (DeckSerial) DeckSerial.printf("KMKEY_UP|%d\n", i); }
-    else if (hasHold && !b.held) kmFire(i, cfg["tap"], cfg);
+    if (b.locked || webConfigMode) { DeckSerial.printf("KMKEY_UP|%d\n", i); }
+    else if (!b.held) {
+      if (maxClicks > 1) {
+        b.released = now;
+        if (++b.clicks >= maxClicks) kmFireClicks(i, cfg);   // đủ số lần tối đa: chạy luôn
+      } else if (hasHold) kmFire(i, cfg["tap"], cfg);
+    }
+  } else if (b.clicks) {                               // đang nhả: chờ xem còn bấm tiếp không
+    uint32_t gap = constrain((int)(cfg["gapMs"] | 350), 150, 1000);
+    if (now - b.released >= gap) kmFireClicks(i, cfg);
   }
 }
 
@@ -221,7 +242,7 @@ void kmPoll() {
   kmSteps -= n * 4;
   interrupts();
   n = constrain(n, -5, 5);
-  if (n && webConfigMode) { if (DeckSerial) DeckSerial.printf("KMKEY|%d\n", KM_KEYS); return; }
+  if (n && webConfigMode) { DeckSerial.printf("KMKEY|%d\n", KM_KEYS); return; }
   for (; n > 0; n--) kmRun(enc[kmAlt ? "altCw" : "cw"]);
   for (; n < 0; n++) kmRun(enc[kmAlt ? "altCcw" : "ccw"]);
 #endif

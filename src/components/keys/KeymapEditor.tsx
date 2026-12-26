@@ -51,7 +51,7 @@ function ActionRow({ label, value, onChange }: { label: string; value?: Action; 
           {type.options.map((o) => <option key={o}>{o}</option>)}
         </select>
       ) : a.t !== "none" ? (
-        <input className={field} value={a.v ?? ""} placeholder={type.hint} maxLength={200} onChange={(e) => onChange({ ...a, v: e.target.value })} />
+        <input className={field} value={a.v ?? ""} placeholder={type.hint} list={a.t === "combo" ? "combo-presets" : undefined} maxLength={200} onChange={(e) => onChange({ ...a, v: e.target.value })} />
       ) : <span />}
     </label>
   );
@@ -138,6 +138,14 @@ export default function KeymapEditor() {
       }
     };
   }, [sendCfgMode]);
+
+  // Gửi lại lệnh khóa phím định kỳ: sau khi kết nối lại, thiết bị có thể đã tự tắt khóa
+  // nên bấm nút không còn báo về web.
+  useEffect(() => {
+    if (!connected) return;
+    const timer = window.setInterval(() => void sendCfgMode(true), 2000);
+    return () => window.clearInterval(timer);
+  }, [connected, sendCfgMode]);
 
   useEffect(() => {
     if (connected) void load();
@@ -244,9 +252,18 @@ export default function KeymapEditor() {
           </>
         )}
         <ActionRow label="Nhấn 1 lần" value={slot.tap} onChange={(tap) => patch({ tap })} />
+        <ActionRow label="Nhấn 2 lần" value={slot.double} onChange={(a) => patch({ double: a })} />
+        <ActionRow label="Nhấn 3 lần" value={slot.triple} onChange={(a) => patch({ triple: a })} />
         <ActionRow label="Ấn giữ" value={slot.hold} onChange={(hold) => patch({ hold })} />
+        <datalist id="combo-presets">
+          <option value="win+shift+s">Chụp một vùng màn hình</option>
+          <option value="ctrl+tab">Sang tab kế tiếp</option>
+          <option value="ctrl+shift+tab">Về tab trước</option>
+          <option value="alt+tab">Đổi cửa sổ</option>
+        </datalist>
         <div className="flex flex-wrap gap-5">
           {number("Giữ bao lâu (ms)", "holdMs", 2000, 300)}
+          {number("Chờ lần bấm tiếp (ms)", "gapMs", 350, 150)}
           {number("Chống spam (ms)", "cd", ["run", "sys", "text"].includes(slot.tap?.t ?? slot.hold?.t) ? 1500 : 0, 0)}
         </div>
       </div>
