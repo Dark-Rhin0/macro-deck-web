@@ -3,7 +3,10 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Macro Deck Configurator",
-  description: "Local-first configurator for DIY macro decks.",
+  description: "Local configurator for Dhino macro decks.",
+  icons: {
+    icon: "/icon.png",
+  },
 };
 
 export default function RootLayout({
