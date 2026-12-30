@@ -20,7 +20,7 @@ static const KmPos KM_MAP[KM_KEYS] = {
 // ENCODER: chưa hàn nên đang tắt. Hàn xong đổi 0 -> 1 rồi nạp lại.
 // Nối VCC -> 3V3 (không dùng 5V), GND -> GND. Xoay bị ngược thì đổi chỗ CLK/DT.
 // Thêm encoder thứ 2 cần nhân đôi phần code "ENCODER" và thêm mục trên web.
-#define KM_HAS_ENCODER 0
+#define KM_HAS_ENCODER 1
 #define KM_CLK 9
 #define KM_DT  10
 #define KM_SW  11
