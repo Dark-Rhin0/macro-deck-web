@@ -81,6 +81,28 @@ static void kmCombo(const char* text) {
   Keyboard.releaseAll();
 }
 
+// Link web phải có https:// để window không nhầm thành app
+static String kmFixUrl(const char* v) {
+  String s(v); s.trim();
+  String low = s; low.toLowerCase();
+  String scheme = "https://";
+  bool isWeb = false;
+  if (low.startsWith("https://"))     { s.remove(0, 8); isWeb = true; }
+  else if (low.startsWith("http://")) { s.remove(0, 7); isWeb = true; scheme = "http://"; }
+  low = s; low.toLowerCase();
+  if (low.startsWith("www."))         { s.remove(0, 4); low.remove(0, 4); isWeb = true; }
+
+  if (!isWeb) {   // phân biệt link với tên app, đường dẫn
+    if (s.indexOf("://") >= 0 || s.indexOf(' ') >= 0 || s.indexOf('\\') >= 0 || s.indexOf('@') >= 0) return s;
+    int slash = low.indexOf('/');
+    String host = slash < 0 ? low : low.substring(0, slash);
+    if (host.indexOf('.') <= 0) return s;
+    if (slash < 0 && (host.endsWith(".exe") || host.endsWith(".lnk") || host.endsWith(".bat") ||
+                      host.endsWith(".cmd") || host.endsWith(".msc") || host.endsWith(".cpl"))) return s;
+  }
+  return scheme + s;
+}
+
 static void kmRunDialog(const char* cmd) {   // mở app / web qua Win+R
   kmCombo("win+r");
   delay(400);
@@ -104,7 +126,31 @@ void kmRun(JsonVariantConst act) {
   if (!usbReady) return;
 
   if (!strcmp(t, "combo")) kmCombo(v);
-  else if (!strcmp(t, "run")) kmRunDialog(v);
+  else if (!strcmp(t, "run")) {
+    String target = v;
+    target.trim();
+
+    String low = target;
+    low.toLowerCase();
+
+    bool isUrl = low.startsWith("http://") ||
+                low.startsWith("https://") ||
+                low.startsWith("www.") ||
+                (low.indexOf('.') > 0 &&
+                  low.indexOf(' ') < 0 &&
+                  low.indexOf('\\') < 0);
+
+    if (isUrl) {
+      kmRunDialog(kmFixUrl(target.c_str()).c_str());
+    } else {
+      // Tự động tìm ứng dụng trong Windows Start Menu
+      kmCombo("win");
+      delay(600);
+      Keyboard.print(target);
+      delay(800);
+      Keyboard.write(KEY_RETURN);
+    }
+  }
   else if (!strcmp(t, "text")) Keyboard.print(v);
   else if (!strcmp(t, "media")) {
     if (!strcmp(v, "volup")) kmConsumer(CONSUMER_CONTROL_VOLUME_INCREMENT);

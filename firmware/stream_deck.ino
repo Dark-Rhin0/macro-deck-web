@@ -1296,10 +1296,11 @@ void executeAction(ActionKind act) {
 }
 
 void setWebConfigMode(bool enabled) {
+  bool changed = webConfigMode != enabled;
   webConfigMode = enabled;
   if (enabled) { lastWebActivityMs = millis(); DeckSerial.println("CFG_MODE_ON"); }
   else { DeckSerial.println("CFG_MODE_OFF"); }
-  if (currentMode == MODE_DASHBOARD && !clockOverlayOnly) {
+  if (changed && currentMode == MODE_DASHBOARD && !clockOverlayOnly) {
     dashboardFrameDirty = true;
     drawDashboard();
   }
