@@ -67,10 +67,10 @@ const TYPES: Record<string, ActionType> = {
   sys: {
     name: "Hệ thống",
     options: [
-      { value: "shutdown", label: "Tắt máy" },
-      { value: "restart", label: "Khởi động lại" },
-      { value: "sleep", label: "Chế độ ngủ" },
-      { value: "lock", label: "Khóa máy" },
+      { value: "shutdown", label: "Shut down" },
+      { value: "restart", label: "Restart" },
+      { value: "sleep", label: "Sleep" },
+      { value: "lock", label: "Screen lock" },
       { value: "altenc", label: "Đổi mode núm xoay" },
     ],
   },
